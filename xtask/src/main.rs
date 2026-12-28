@@ -8,12 +8,13 @@ fn main() -> anyhow::Result<()> {
     match command.as_str() {
         "gen-tokens" => gen_tokens(),
         "verify-sdk" => verify_sdk(),
+        "stage-release" => stage_release(),
         "gen-bindings" => {
             println!("Requires the unpacked 2.0.0-beta.3 SDK and libclang; regenerate bindings.rs manually with bindgen 0.73.2.");
             Ok(())
         }
         _ => {
-            println!("commands: gen-tokens | verify-sdk | gen-bindings");
+            println!("commands: gen-tokens | verify-sdk | gen-bindings | stage-release");
             Ok(())
         }
     }
@@ -50,5 +51,37 @@ fn verify_sdk() -> anyhow::Result<()> {
     let sdk = ultralight2_sys::Sdk::load(&dir)?;
     println!("Ultralight version: {}", sdk.version());
     println!("all C API exports resolved");
+    Ok(())
+}
+
+/// Stage the runtime DLLs and resources next to the release executable.
+/// `storage::install_dir()` is the exe's directory and `sdk_dir()` looks for
+/// `<install dir>/sdk/bin` first, so a staged release can be launched by
+/// double-clicking from any working directory.
+fn stage_release() -> anyhow::Result<()> {
+    let root = workspace_root();
+    let out = root.join("target").join("release");
+    let exe = out.join("easydict-win.exe");
+    anyhow::ensure!(exe.is_file(), "release exe not found: {} (run cargo build --release first)", exe.display());
+    let sdk = root.join("sdk");
+    let bin_dst = out.join("sdk").join("bin");
+    let res_dst = out.join("sdk").join("resources");
+    std::fs::create_dir_all(&bin_dst)?;
+    std::fs::create_dir_all(&res_dst)?;
+    for dll in ["UltralightCore.dll", "WebCore.dll", "Ultralight.dll", "AppCore.dll"] {
+        let src = sdk.join("bin").join(dll);
+        anyhow::ensure!(src.is_file(), "missing {}", src.display());
+        let dst = bin_dst.join(dll);
+        std::fs::copy(&src, &dst)?;
+        println!("{}: {} bytes", dst.display(), std::fs::metadata(&dst)?.len());
+    }
+    for res in ["cacert.pem", "icudt67l.dat"] {
+        let src = sdk.join("resources").join(res);
+        anyhow::ensure!(src.is_file(), "missing {}", src.display());
+        let dst = res_dst.join(res);
+        std::fs::copy(&src, &dst)?;
+        println!("{}: {} bytes", dst.display(), std::fs::metadata(&dst)?.len());
+    }
+    println!("staged release: {} + sdk/", exe.display());
     Ok(())
 }

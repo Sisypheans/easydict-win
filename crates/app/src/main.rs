@@ -1,3 +1,4 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 //! Application entry point: wires the Win32 shell, Ultralight host, dictionary
 //! query thread and the optional modules (Anki, online translation, TTS).
 //!
@@ -587,9 +588,28 @@ fn translate_thread(rx: Receiver<TranslateRequest>, tx: Sender<TranslateResult>,
     }
 }
 
+/// The release binary is a GUI subsystem application: there is no console
+/// attached, so `tracing` has to write to a file. Falls back to stderr (a
+/// no-op for the GUI subsystem, harmless) when the log file cannot be opened.
+fn init_logging() {
+    let path = storage::data_dir().join("app.log");
+    match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(file) => {
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(std::sync::Mutex::new(file))
+                .init();
+        }
+        Err(e) => {
+            tracing_subscriber::fmt().with_max_level(tracing::Level::INFO).init();
+            tracing::warn!(%e, path = %path.display(), "app.log unavailable");
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt().with_max_level(tracing::Level::INFO).init();
     storage::ensure_data_dir()?;
+    init_logging();
     let (config, db) = storage::open_default()?;
     win_shell::set_double_click_window_ms(config.double_click_window_ms);
 
