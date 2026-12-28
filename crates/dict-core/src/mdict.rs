@@ -59,7 +59,7 @@ impl Dictionary {
     fn open(id: u32, doc: &DictDoc, docs: &[DictDoc]) -> Result<Self> {
         let path = &doc.path;
         let mdx = MdxFile::open(path).map_err(|e| Error::Format(format!("{}: {e}", path.display())))?;
-        let title = mdx.header().title().map(str::to_string).unwrap_or_else(|| doc.title.clone());
+        let title = display_title(mdx.header().title(), &doc.title);
         let stem = base_name(path);
         let dir = path.parent().unwrap_or(Path::new("."));
         let same_dir = |p: &Path| p.parent() == Some(dir);
@@ -91,6 +91,21 @@ impl Dictionary {
     }
 }
 
+/// Android's `DictionaryManager.displayTitle`: MDX headers sometimes carry
+/// placeholder titles such as "Title (No HTML code allowed)" or
+/// "MDX Dictionary". Fall back to the file stem in those cases.
+pub fn display_title(title: Option<&str>, file_stem: &str) -> String {
+    let value = title.unwrap_or("").trim();
+    if value.is_empty()
+        || value.eq_ignore_ascii_case("MDX Dictionary")
+        || value.eq_ignore_ascii_case("Title (No HTML code allowed)")
+    {
+        file_stem.to_string()
+    } else {
+        value.to_string()
+    }
+}
+
 /// `朗文.1.mdd` -> `朗文`, `新世纪英汉大词典-final.mdx` -> `新世纪英汉大词典-final`
 fn base_name(p: &Path) -> String {
     let mut s = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -112,6 +127,9 @@ fn base_name(p: &Path) -> String {
 /// enable/disable changes, and shared with the query thread through an `Arc`.
 pub struct DictionarySet {
     dicts: Vec<Dictionary>,
+    /// All registered files, including CSS/JS/MDD companions whose stem does
+    /// not match the MDX (Android `DictionaryManager.documents()`).
+    docs: Vec<DictDoc>,
     cache: Mutex<ResultCache>,
 }
 
@@ -127,6 +145,7 @@ impl DictionarySet {
         }
         Ok(Self {
             dicts,
+            docs: docs.to_vec(),
             cache: Mutex::new(ResultCache::default()),
         })
     }
@@ -135,6 +154,32 @@ impl DictionarySet {
     pub fn len(&self) -> usize { self.dicts.len() }
     pub fn titles(&self) -> Vec<(u32, String)> {
         self.dicts.iter().map(|d| (d.id, d.title.clone())).collect()
+    }
+    /// Android's `DictionaryManager.asset(stylesheet, dictId, href)`:
+    /// look up a registered external .css/.js by its **file name** first
+    /// (the stem need not match the MDX), then fall back to MDD resources.
+    pub fn stylesheet(&self, _dict_id: u32, href: &str) -> Option<String> {
+        self.asset(href, DocKind::Css)
+    }
+    pub fn script(&self, _dict_id: u32, href: &str) -> Option<String> {
+        self.asset(href, DocKind::Js)
+    }
+    fn asset(&self, href: &str, kind: DocKind) -> Option<String> {
+        let name = href.rsplit(['/', '\\']).next()?
+            .split(['?', '#']).next()?.trim();
+        if name.is_empty() { return None; }
+        if let Some(doc) = self.docs.iter().find(|d| {
+            d.kind == kind && d.path.file_name()
+                .map(|f| f.to_string_lossy().eq_ignore_ascii_case(name))
+                .unwrap_or(false)
+        }) {
+            if let Ok(text) = std::fs::read_to_string(&doc.path) {
+                return Some(text);
+            }
+        }
+        let bytes = self.find_resource(&normalise_resource_key(href))
+            .or_else(|| self.find_resource(&normalise_resource_key(name)))?;
+        String::from_utf8(bytes).ok()
     }
     pub fn styles(&self, dict_id: u32) -> Vec<String> {
         self.dicts.iter().find(|d| d.id == dict_id).map(|d| d.css.clone()).unwrap_or_default()
@@ -269,6 +314,12 @@ mod tests {
     fn base_name_parts() {
         assert_eq!(base_name(Path::new("C:/d/朗文.1.mdd")), "朗文");
         assert_eq!(base_name(Path::new("C:/d/新世纪.mdx")), "新世纪");
+    }
+    #[test]
+    fn placeholder_titles_use_file_stem() {
+        assert_eq!(display_title(Some("Title (No HTML code allowed)"), "新世纪英汉大词典-final"), "新世纪英汉大词典-final");
+        assert_eq!(display_title(Some("MDX Dictionary"), "朗文"), "朗文");
+        assert_eq!(display_title(Some("朗文当代高级英语词典6th"), "朗文"), "朗文当代高级英语词典6th");
     }
     #[test]
     fn redirect_detection() {

@@ -24,7 +24,7 @@ border-top:1px solid #E6E9EE;border-bottom:1px solid #E6E9EE;
 font-size:14px;color:#4A5058;cursor:pointer;user-select:none;}
 .edc-section:first-child .edc-head{margin-top:0;border-top:none;}
 .edc-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 1 auto;min-width:0;}
-.edc-add{flex:none;width:22px;height:22px;margin:0 0 0 5px;border-radius:11px;
+.edc-add{display:inline-block;flex:none;width:22px;height:22px;margin:0 0 0 5px;border-radius:11px;
 line-height:21px;text-align:center;font-size:17px;color:#3478F6;
 border:1px solid #B9CBE8;background:#fff;}
 .edc-chev{width:10px;height:10px;flex:none;margin:-5px 4px 0 auto;

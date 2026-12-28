@@ -12,12 +12,14 @@
 //! Ultralight's row pitch, so source x/y coordinates stay in surface pixels
 //! while the trailing padding columns are never drawn.
 
+use std::ptr;
 use std::sync::Once;
 
 use windows_sys::Win32::Foundation::RECT;
+use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, SRCCOPY, StretchDIBits, HDC,
-    CreateSolidBrush, DeleteObject, FillRect,
+    CreateSolidBrush, DeleteObject, FillRect, ReleaseDC, GetDC,
 };
 
 use ultralight2_sys::UL_BITMAP_FORMAT_BGRA8_UNORM_SRGB;
@@ -25,16 +27,38 @@ use ultralight2_sys::UL_BITMAP_FORMAT_BGRA8_UNORM_SRGB;
 use crate::UlHost;
 
 /// Paint the current CPU surface's dirty rectangle into the popup's HDC.
-pub fn paint(host: &mut UlHost, hdc: HDC) { paint_impl(host, hdc, false); }
+pub fn paint(host: &mut UlHost, hdc: HDC) { paint_impl(host, hdc, ptr::null_mut(), false); }
 
 /// Repaint the whole surface (used after a resize, DPI change or a fresh
 /// show). Incremental blits rely on the previous frame still being on screen;
 /// after the client rect changed those pixels are stale and must be cleared.
-pub fn paint_full(host: &mut UlHost, hdc: HDC) { paint_impl(host, hdc, true); }
+///
+/// `hwnd` is needed because `BeginPaint`'s HDC is clipped to the invalid
+/// rect: during a resize that is only the newly exposed strip, so a full
+/// blit through it would leave old content (ghosting) everywhere else.
+/// `GetDC` returns an HDC clipped only to the visible region.
+pub fn paint_full(host: &mut UlHost, hdc: HDC, hwnd: HWND) {
+    paint_impl(host, hdc, hwnd, true);
+}
 
 static GEOMETRY_LOGGED: Once = Once::new();
 
-fn paint_impl(host: &mut UlHost, hdc: HDC, full: bool) {
+fn paint_impl(host: &mut UlHost, hdc: HDC, hwnd: HWND, full: bool) {
+    // A full repaint must not be clipped to BeginPaint's update region.
+    let (target_hdc, unclipped) = if full && !hwnd.is_null() {
+        let dc = unsafe { GetDC(hwnd) };
+        if !dc.is_null() { (dc, true) } else { (hdc, false) }
+    } else {
+        (hdc, false)
+    };
+    if target_hdc.is_null() { return; }
+    paint_inner(host, target_hdc, full);
+    if unclipped {
+        unsafe { ReleaseDC(hwnd, target_hdc) };
+    }
+}
+
+fn paint_inner(host: &mut UlHost, hdc: HDC, full: bool) {
     if hdc.is_null() { return; }
     let sdk = host.sdk();
     let surface = unsafe { (sdk.ul_view_get_surface)(host.view()) };
@@ -85,8 +109,9 @@ fn paint_impl(host: &mut UlHost, hdc: HDC, full: bool) {
 
     let offset = host.config().viewport_top;
     if full {
-        // Clear the viewport so no stale frame survives outside the bitmap.
-        let bg = RECT { left: 0, top: offset, right: width, bottom: offset + height };
+        // Clear the entire client area so no stale frame survives outside
+        // the bitmap (including the top bar before it is repainted).
+        let bg = RECT { left: 0, top: 0, right: width, bottom: offset + height };
         let brush = unsafe { CreateSolidBrush(0x00FF_FFFF) };
         if !brush.is_null() {
             unsafe { FillRect(hdc, &bg, brush); DeleteObject(brush) };

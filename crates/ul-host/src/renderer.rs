@@ -202,8 +202,8 @@ impl UlHost {
     }
 
     /// Full-surface repaint after the viewport size changed.
-    pub fn paint_full(&mut self, hdc: windows_sys::Win32::Graphics::Gdi::HDC) {
-        crate::paint::paint_full(self, hdc);
+    pub fn paint_full(&mut self, hdc: windows_sys::Win32::Graphics::Gdi::HDC, hwnd: windows_sys::Win32::Foundation::HWND) {
+        crate::paint::paint_full(self, hdc, hwnd);
     }
 }
 

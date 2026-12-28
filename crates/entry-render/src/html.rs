@@ -69,10 +69,11 @@ pub fn render(sections: &[Section], providers: &Providers<'_>, opts: RenderOptio
         body.push_str(&escape_html(&section.title));
         body.push_str("</span>");
         if opts.show_anki_button {
-            body.push_str("<span class=\"edc-add\" onclick=\"event.stopPropagation();");
-            body.push_str("if(window.EasyDictAnki)EasyDictAnki.edAnki('");
+            // Android EntryRenderer's per-dictionary "+" button: a custom
+            // link avoids needing a JS bridge and carries the section index.
+            body.push_str("<a class=\"edc-add\" href=\"app://anki?dict=");
             body.push_str(&i.to_string());
-            body.push_str("')\">+</span>");
+            body.push_str("\" onclick=\"event.stopPropagation()\">+</a>");
         }
         body.push_str("<span class=\"edc-chev\"></span></div><div class=\"edc-body\">");
         for entry in &section.entries {
@@ -180,6 +181,13 @@ mod tests {
         assert!(html.contains("file:///res/img/b.png"));
         assert!(!html.contains("<a name="));
         assert_eq!(html.matches("window.x=1").count(), 1);
+    }
+    #[test]
+    fn anki_button_carries_section_index() {
+        let p = providers();
+        let s = Section { dict_id: 1, title: "A".into(), plain_text: false, entries: vec!["<b>x</b>".into()] };
+        let html = render(&[s], &p, RenderOptions { show_anki_button: true });
+        assert!(html.contains("class=\"edc-add\" href=\"app://anki?dict=0\""));
     }
     #[test]
     fn plain_text_and_empty() {

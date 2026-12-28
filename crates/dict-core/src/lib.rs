@@ -9,7 +9,7 @@ mod mdict;
 
 use std::collections::{HashMap, VecDeque};
 
-pub use mdict::{DictionarySet, ResourceKey, normalise_resource_key};
+pub use mdict::{DictionarySet, ResourceKey, display_title, normalise_resource_key};
 
 use storage::DictDoc;
 
