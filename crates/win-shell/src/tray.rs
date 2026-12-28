@@ -105,8 +105,9 @@ impl TrayIcon {
         if menu.is_null() {
             return None;
         }
-        let settings = crate::window::wide("Settings\0");
-        let exit = crate::window::wide("Exit\0");
+        let t = crate::strings();
+        let settings = crate::window::wide(&format!("{}\0", t.settings));
+        let exit = crate::window::wide(&format!("{}\0", t.exit));
         unsafe {
             AppendMenuW(menu, 0, CMD_SETTINGS as usize, settings.as_ptr());
             AppendMenuW(menu, 0, CMD_EXIT as usize, exit.as_ptr());

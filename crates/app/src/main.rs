@@ -68,6 +68,8 @@ impl EventSink for AppSink {
             ShellEvent::Interactive => tracing::debug!("popup interactive"),
             ShellEvent::ToggleDrawer => tracing::debug!("toggle drawer"),
             ShellEvent::Topbar(action) => tracing::debug!(?action, "top bar action"),
+            ShellEvent::TopbarWheel { delta } => tracing::debug!(delta, "switch dictionary source"),
+            ShellEvent::TopbarDrag { dx } => tracing::debug!(dx, "drag dictionary capsule"),
             ShellEvent::Mouse { msg, .. } => tracing::trace!(msg, "mouse event"),
             ShellEvent::DpiChanged { dpi } => tracing::debug!(dpi, "dpi changed"),
             ShellEvent::Repaint { hdc } => {

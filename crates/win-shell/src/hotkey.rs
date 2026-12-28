@@ -12,7 +12,6 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::{Error, Result, WM_APP_DOUBLE_COPY};
-use crate::clipboard::sequence_number;
 
 const VK_CONTROL: u32 = 0x11;
 const VK_LCONTROL: u32 = 0xA2;
@@ -28,7 +27,6 @@ struct HookState {
     host: HWND,
     ctrl_down: bool,
     first_at: Option<u32>,
-    first_seq: u32,
 }
 
 static STATE: OnceLock<Mutex<HookState>> = OnceLock::new();
@@ -44,7 +42,6 @@ impl KeyboardHook {
                 host,
                 ctrl_down: false,
                 first_at: None,
-                first_seq: sequence_number(),
             })
         });
         let instance = unsafe { GetModuleHandleW(ptr::null()) };
@@ -100,22 +97,20 @@ fn on_key(wparam: WPARAM, kb: &KBDLLHOOKSTRUCT) {
     match st.first_at {
         None => {
             st.first_at = Some(now);
-            st.first_seq = sequence_number();
         }
         Some(first) => {
             let elapsed = now.wrapping_sub(first);
             if elapsed > DOUBLE_CLICK_WINDOW_MS {
                 // Timeout: treat this as a fresh first press.
                 st.first_at = Some(now);
-                st.first_seq = sequence_number();
                 return;
             }
-            let copied = sequence_number() != st.first_seq;
             st.first_at = None;
-            if copied {
-                // No clipboard work inside the hook; the UI thread does it.
-                unsafe { PostMessageW(st.host, WM_APP_DOUBLE_COPY, 0, 0) };
-            }
+            // Always post, even when the clipboard sequence number did not
+            // change: an unchanged text clipboard is still valid for lookup.
+            // The UI thread decides whether this was a file copy, which
+            // belongs to other software sharing this hotkey.
+            unsafe { PostMessageW(st.host, WM_APP_DOUBLE_COPY, 0, 0) };
         }
     }
 }

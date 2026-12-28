@@ -10,11 +10,11 @@ use std::ptr;
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
-use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT, ScreenToClient};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::{Error, EventSink, Point, Result, ShellEvent, TopbarAction};
+use crate::{Error, EventSink, Point, Result, ShellEvent, Theme, TopbarAction};
 
 const GWLP_USERDATA: i32 = -21;
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
@@ -34,6 +34,9 @@ pub(crate) struct ShellState {
     pub(crate) popup_size: (i32, i32),
     pub(crate) dpi: u32,
     pub(crate) suggest: Option<HWND>,
+    /// Start x of a left-button drag inside the dictionary capsule.
+    pub(crate) drag_start: Option<i32>,
+    pub(crate) theme: Theme,
 }
 
 impl ShellState {
@@ -121,6 +124,8 @@ impl Windows {
             popup_size: (w, h),
             dpi,
             suggest: None,
+            drag_start: None,
+            theme: Theme::Light,
         }));
         unsafe {
             SetWindowLongPtrW(host, GWLP_USERDATA, state as isize);
@@ -343,7 +348,40 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             post_action(st.host, ACTION_CLICK, lparam);
             0
         }
-        WM_MOUSEWHEEL | WM_MOUSEMOVE | WM_LBUTTONUP | WM_RBUTTONUP => {
+        WM_MOUSEHWHEEL => {
+            st.emit(ShellEvent::TopbarWheel { delta: wheel_delta(wparam) });
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let delta = wheel_delta(wparam);
+            if in_capsule(hwnd, st.dpi) {
+                st.emit(ShellEvent::TopbarWheel { delta });
+            } else {
+                st.emit(ShellEvent::Mouse { msg, wparam, lparam });
+            }
+            0
+        }
+        WM_MOUSEMOVE => {
+            if (wparam & MK_LBUTTON) != 0 {
+                if let Some(start) = st.drag_start {
+                    let x = crate::loword_lparam(lparam);
+                    let dx = x - start;
+                    if dx.abs() >= capsule_step(st.dpi) {
+                        st.drag_start = Some(x);
+                        st.emit(ShellEvent::TopbarDrag { dx });
+                        return 0;
+                    }
+                }
+            }
+            st.emit(ShellEvent::Mouse { msg, wparam, lparam });
+            0
+        }
+        WM_LBUTTONUP => {
+            st.drag_start = None;
+            st.emit(ShellEvent::Mouse { msg, wparam, lparam });
+            0
+        }
+        WM_RBUTTONUP => {
             st.emit(ShellEvent::Mouse { msg, wparam, lparam });
             0
         }
@@ -369,8 +407,11 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         }
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
-            unsafe { BeginPaint(hwnd, &mut ps) };
-            st.emit(ShellEvent::Repaint { hdc: ps.hdc });
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            let width = st.popup_size.0;
+            let dpi = st.dpi;
+            crate::topbar::paint(hdc, width, dpi, st.theme);
+            st.emit(ShellEvent::Repaint { hdc });
             unsafe { EndPaint(hwnd, &ps) };
             0
         }
@@ -388,6 +429,7 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
 
 const VK_ESCAPE: u32 = 0x1B;
 const WM_LBUTTONDOWN_MSG: u32 = 0x0201;
+const MK_LBUTTON: usize = 0x0001;
 
 pub(crate) const WM_APP_SHELL_ACTION: u32 = 0x8000 + 5;
 pub(crate) const ACTION_HIDE: usize = 1;
@@ -403,12 +445,22 @@ pub(crate) fn click_event(lparam: isize) -> ShellEvent {
 
 /// Top-bar button identifiers, used by `TopbarAction`.
 pub(crate) fn action_from_point(x: i32, y: i32, width: i32, dpi: u32) -> Option<TopbarAction> {
+    let icon = crate::dpi::scale_size((40, 40), dpi).0;
     let height = crate::dpi::scale_size((920, 46), dpi).1;
     if y < 0 || y > height {
         return None;
     }
-    // Right-hand button strip is 6 icons of 40 logical pixels each.
-    let icon = crate::dpi::scale_size((40, 40), dpi).0;
+    // Left cluster: history back/forward, then the dictionary-source capsule.
+    if x < icon {
+        return Some(TopbarAction::HistoryBack);
+    }
+    if x < icon * 2 {
+        return Some(TopbarAction::HistoryForward);
+    }
+    if x < icon * 8 {
+        return Some(TopbarAction::DictSource);
+    }
+    // Right-hand button strip is 6 icons.
     let first = width - icon * 6;
     if x < first {
         return None;
@@ -422,4 +474,25 @@ pub(crate) fn action_from_point(x: i32, y: i32, width: i32, dpi: u32) -> Option<
         5 => Some(TopbarAction::Close),
         _ => None,
     }
+}
+
+fn wheel_delta(wparam: WPARAM) -> i32 {
+    ((wparam >> 16) & 0xFFFF) as i16 as i32
+}
+
+fn capsule_step(dpi: u32) -> i32 {
+    crate::dpi::scale_size((40, 40), dpi).0
+}
+
+/// Wheel coordinates for WM_MOUSEWHEEL are screen-relative; convert them
+/// before checking the capsule region.
+fn in_capsule(hwnd: HWND, dpi: u32) -> bool {
+    let icon = crate::dpi::scale_size((40, 40), dpi).0;
+    let height = crate::dpi::scale_size((920, 46), dpi).1;
+    let mut p: POINT = unsafe { std::mem::zeroed() };
+    unsafe {
+        GetCursorPos(&mut p);
+        ScreenToClient(hwnd, &mut p);
+    }
+    p.y >= 0 && p.y < height && p.x >= icon * 2 && p.x < icon * 8
 }

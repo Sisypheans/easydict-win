@@ -36,6 +36,7 @@ extras = { path = "crates/extras" }
 # declarations-only crate, so the union has no runtime cost).
 windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",

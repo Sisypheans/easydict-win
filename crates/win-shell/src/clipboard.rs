@@ -10,6 +10,7 @@ use windows_sys::Win32::System::DataExchange::*;
 use windows_sys::Win32::System::Memory::*;
 
 const CF_UNICODETEXT: u32 = 13;
+const CF_HDROP: u32 = 15;
 const MAX_ATTEMPTS: usize = 5;
 
 pub(crate) fn sequence_number() -> u32 {
@@ -51,4 +52,10 @@ unsafe fn read_locked() -> Option<String> {
     let text = String::from_utf16_lossy(&words[..end]);
     unsafe { GlobalUnlock(handle) };
     Some(text)
+}
+
+/// True when the clipboard currently holds a file list (CF_HDROP).
+/// Called on the UI thread only, before reading Unicode text.
+pub(crate) fn is_file_copy() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_HDROP) != 0 }
 }

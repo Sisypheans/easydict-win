@@ -6,6 +6,7 @@
 
 mod clipboard;
 mod dpi;
+mod i18n;
 mod hotkey;
 mod theme;
 mod topbar;
@@ -20,6 +21,7 @@ use windows_sys::Win32::Graphics::Gdi::HDC;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+pub use i18n::{Lang, Strings, strings, system_lang};
 pub use theme::{ColorTokens, Theme};
 
 use window::Windows;
@@ -42,6 +44,9 @@ pub struct Point {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopbarAction {
+    HistoryBack,
+    HistoryForward,
+    DictSource,
     Pronounce,
     Favorite,
     Pin,
@@ -60,6 +65,10 @@ pub enum ShellEvent {
     Interactive,
     ToggleDrawer,
     Topbar(TopbarAction),
+    /// Horizontal wheel / vertical wheel over the dictionary capsule.
+    TopbarWheel { delta: i32 },
+    /// Drag across the dictionary capsule; dx is in physical pixels.
+    TopbarDrag { dx: i32 },
     Mouse { msg: u32, wparam: usize, lparam: isize },
     DpiChanged { dpi: u32 },
     Repaint { hdc: HDC },
@@ -130,6 +139,11 @@ impl Shell {
             }
 
             if msg.message == WM_APP_DOUBLE_COPY {
+                // File copies are left alone: the hook never intercepts keys,
+                // so software sharing this hotkey still sees both presses.
+                if clipboard::is_file_copy() {
+                    continue;
+                }
                 let text = clipboard::read_unicode_text();
                 let cursor = cursor_position();
                 if let Some(text) = text {
@@ -149,6 +163,9 @@ impl Shell {
                         let y = hiword_lparam(msg.lParam);
                         let dpi = self.windows.state().dpi;
                         if let Some(action) = window::action_from_point(x, y, width, dpi) {
+                            if matches!(action, TopbarAction::DictSource) {
+                                self.windows.state().drag_start = Some(x);
+                            }
                             self.windows.state().emit(ShellEvent::Topbar(action));
                         }
                         self.windows.state().emit(window::click_event(msg.lParam));
