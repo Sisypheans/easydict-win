@@ -279,7 +279,7 @@ impl AppSink {
             }
             OnlinePhase::Failed(error) => {
                 out.push_str(&format!("<p>{}</p>", escape_html(&fill(t.online_failed, error))));
-                out.push_str(&link());
+                if self.has_online_engine { out.push_str(&link()); }
             }
         }
         out.push_str("</div></div>");
