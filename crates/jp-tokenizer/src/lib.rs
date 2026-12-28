@@ -1,14 +1,16 @@
-//! Japanese tokenization via `sudachi.rs` v0.7.0 with V1 dictionaries
+//! Japanese tokenization via `sudachi.rs` 0.7.0 with V1 dictionaries
 //! (SudachiDict >= v202610), matching the Android app's Java 0.8.2 setup.
 //!
-//! TODO(next pass): modules `sudachi`, `dicts`, `split`.
-//! Known constraints to implement against:
-//! - JapaneseDictionary is a self-referential mmap structure; add compile-time
-//!   `Send + Sync` assertions before sharing it across threads.
-//! - StatefulTokenizer methods take `&mut self`; share `Arc<Dictionary>` and
-//!   keep one tokenizer per thread (or guard it with a mutex).
-//! - `.dic` replacement must use `.part` + rename, never in-place overwrite.
-//! - SplitMode.B, surface(), dictionaryForm(), normalizedForm(), POS levels.
+//! The system dictionary is installed under `<install dir>/sudachi/`; the
+//! download/extract rules follow `SudachiDicts.kt` (`.part` + rename).
+
+mod analysis;
+mod dicts;
+mod split;
+
+pub use analysis::JpTokenizer;
+pub use dicts::{DictType, Source, dic_path, download_url, install, installed, latest_version};
+pub use split::{headword, sentences};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

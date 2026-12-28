@@ -19,6 +19,8 @@ pub struct Config {
     /// Extra directory appended to the imported dictionary directories.
     /// Empty means "no default directory"; the user imports explicitly.
     pub extra_dict_dirs: Vec<PathBuf>,
+    /// Proxy used when downloading the Sudachi system dictionary.
+    pub sudachi_proxy: String,
     pub anki: AnkiConfig,
     pub online: OnlineConfig,
     pub tts: TtsConfig,
@@ -69,6 +71,7 @@ impl Default for Config {
             window_width: 920,
             window_height: 600,
             extra_dict_dirs: Vec::new(),
+            sudachi_proxy: "http://127.0.0.1:7893".into(),
             anki: AnkiConfig::default(),
             online: OnlineConfig::default(),
             tts: TtsConfig::default(),
