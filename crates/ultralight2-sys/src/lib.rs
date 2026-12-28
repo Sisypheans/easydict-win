@@ -70,6 +70,7 @@ pub struct Sdk {
 
     // Platform handlers
     pub ul_platform_set_file_system: unsafe extern "C" fn(ULFileSystem),
+    pub ul_platform_set_surface_definition: unsafe extern "C" fn(ULSurfaceDefinition),
     pub ul_enable_platform_font_loader: unsafe extern "C" fn(),
     pub ul_enable_default_logger: unsafe extern "C" fn(ULString),
 
@@ -139,8 +140,12 @@ pub struct Sdk {
     pub ul_view_fire_key_event: unsafe extern "C" fn(ULView, ULKeyEvent),
     pub ul_view_fire_scroll_event: unsafe extern "C" fn(ULView, ULScrollEvent),
 
-    // CPU Surface: default BitmapSurface plus dirty-rectangle incremental paint
+    // CPU Surface: custom DIBSurface installed via ulPlatformSetSurfaceDefinition
     pub ul_bitmap_surface_get_bitmap: unsafe extern "C" fn(ULBitmapSurface) -> ULBitmap,
+    pub ul_surface_get_width: unsafe extern "C" fn(ULSurface) -> c_uint,
+    pub ul_surface_get_height: unsafe extern "C" fn(ULSurface) -> c_uint,
+    pub ul_surface_get_row_bytes: unsafe extern "C" fn(ULSurface) -> c_uint,
+    pub ul_surface_get_size: unsafe extern "C" fn(ULSurface) -> usize,
     pub ul_surface_get_dirty_bounds: unsafe extern "C" fn(ULSurface) -> ULIntRect,
     pub ul_surface_clear_dirty_bounds: unsafe extern "C" fn(ULSurface),
     pub ul_surface_get_dirty_rect_count: unsafe extern "C" fn(ULSurface) -> c_uint,
@@ -204,6 +209,7 @@ impl Sdk {
                 ul_config_set_max_update_time: sym!(ultralight, "ulConfigSetMaxUpdateTime", unsafe extern "C" fn(ULConfig, c_double)),
 
                 ul_platform_set_file_system: sym!(ultralight, "ulPlatformSetFileSystem", unsafe extern "C" fn(ULFileSystem)),
+                ul_platform_set_surface_definition: sym!(ultralight, "ulPlatformSetSurfaceDefinition", unsafe extern "C" fn(ULSurfaceDefinition)),
                 ul_enable_platform_font_loader: sym!(appcore, "ulEnablePlatformFontLoader", unsafe extern "C" fn()),
                 ul_enable_default_logger: sym!(appcore, "ulEnableDefaultLogger", unsafe extern "C" fn(ULString)),
 
@@ -260,6 +266,10 @@ impl Sdk {
                 ul_view_fire_scroll_event: sym!(ultralight, "ulViewFireScrollEvent", unsafe extern "C" fn(ULView, ULScrollEvent)),
 
                 ul_bitmap_surface_get_bitmap: sym!(ultralight, "ulBitmapSurfaceGetBitmap", unsafe extern "C" fn(ULBitmapSurface) -> ULBitmap),
+                ul_surface_get_width: sym!(ultralight, "ulSurfaceGetWidth", unsafe extern "C" fn(ULSurface) -> c_uint),
+                ul_surface_get_height: sym!(ultralight, "ulSurfaceGetHeight", unsafe extern "C" fn(ULSurface) -> c_uint),
+                ul_surface_get_row_bytes: sym!(ultralight, "ulSurfaceGetRowBytes", unsafe extern "C" fn(ULSurface) -> c_uint),
+                ul_surface_get_size: sym!(ultralight, "ulSurfaceGetSize", unsafe extern "C" fn(ULSurface) -> usize),
                 ul_surface_get_dirty_bounds: sym!(ultralight, "ulSurfaceGetDirtyBounds", unsafe extern "C" fn(ULSurface) -> ULIntRect),
                 ul_surface_clear_dirty_bounds: sym!(ultralight, "ulSurfaceClearDirtyBounds", unsafe extern "C" fn(ULSurface)),
                 ul_surface_get_dirty_rect_count: sym!(ultralight, "ulSurfaceGetDirtyRectCount", unsafe extern "C" fn(ULSurface) -> c_uint),

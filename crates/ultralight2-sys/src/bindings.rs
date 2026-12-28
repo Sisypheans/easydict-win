@@ -8,7 +8,7 @@
 
 #![allow(non_camel_case_types, dead_code)]
 
-use std::ffi::c_void;
+use std::ffi::{c_int, c_uint, c_void};
 
 pub type ULConfig = *mut c_void;
 pub type ULRenderer = *mut c_void;
@@ -74,6 +74,36 @@ pub struct ULFileSystem {
     pub get_file_mime_type: ULGetFileMimeType,
     pub get_file_charset: ULGetFileCharset,
     pub open_file: ULOpenFile,
+}
+
+/// Callback signatures from CAPI_Surface.h (`ULSurfaceDefinition`).
+/// `scroll` is left as `None` (NULL): like AppCore's DIBSurface, the library
+/// then shifts the locked buffer itself and reports the whole rect dirty.
+pub type ULSurfaceCreate = unsafe extern "C" fn(c_uint, c_uint) -> *mut c_void;
+pub type ULSurfaceDestroy = unsafe extern "C" fn(*mut c_void);
+pub type ULSurfaceGetUint = unsafe extern "C" fn(*mut c_void) -> c_uint;
+pub type ULSurfaceGetSize = unsafe extern "C" fn(*mut c_void) -> usize;
+pub type ULSurfaceLockPixels = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+pub type ULSurfaceUnlockPixels = unsafe extern "C" fn(*mut c_void);
+pub type ULSurfaceResize = unsafe extern "C" fn(*mut c_void, c_uint, c_uint);
+pub type ULSurfaceScroll =
+    unsafe extern "C" fn(*mut c_void, ULIntRect, c_int, c_int) -> bool;
+
+/// `ULSurfaceDefinition` from CAPI_Surface.h; passed by value to
+/// `ulPlatformSetSurfaceDefinition()` before `ulCreateRenderer()`.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct ULSurfaceDefinition {
+    pub create: ULSurfaceCreate,
+    pub destroy: ULSurfaceDestroy,
+    pub get_width: ULSurfaceGetUint,
+    pub get_height: ULSurfaceGetUint,
+    pub get_row_bytes: ULSurfaceGetUint,
+    pub get_size: ULSurfaceGetSize,
+    pub lock_pixels: ULSurfaceLockPixels,
+    pub unlock_pixels: ULSurfaceUnlockPixels,
+    pub resize: ULSurfaceResize,
+    pub scroll: Option<ULSurfaceScroll>,
 }
 
 // CAPI_Defines.h: ULMouseEventType

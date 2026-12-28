@@ -21,7 +21,9 @@ use std::ptr;
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::{HDC, InvalidateRect};
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, CreateWaitableTimerW, INFINITE, SetWaitableTimer,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub use hotkey::set_double_click_window_ms;
@@ -81,6 +83,9 @@ pub enum ShellEvent {
     SizeCommitted,
     DpiChanged { dpi: u32 },
     Repaint { hdc: HDC },
+    /// High-frequency UI tick from a waitable timer (~60 Hz), following
+    /// AppCore's `AppWin::Run()` instead of a low-priority 30 ms WM_TIMER.
+    Tick,
     ThemeChanged,
     TraySettings,
     TrayExit,
@@ -192,126 +197,155 @@ impl Shell {
     }
 
     /// Runs the Win32 message loop until `TrayExit` or `WM_QUIT`.
+    ///
+    /// A waitable timer drives the ~60 Hz render tick (AppCore's `AppWin::Run`
+    /// pattern). `WM_TIMER` is synthesized only when the queue is empty, so
+    /// continuous `WM_MOUSEWHEEL` messages starved it during scrolling.
     pub fn run(&mut self) -> Result<()> {
-        loop {
-            let mut msg: MSG = unsafe { std::mem::zeroed() };
-            let ret = unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) };
-            if ret == -1 {
-                return Err(Error::Win32("GetMessageW failed"));
-            }
-            if ret == 0 {
-                tracing::info!("message loop ended");
-                break;
-            }
+        const FRAME_PERIOD_MS: i32 = 16;
+        let timer = unsafe { CreateWaitableTimerW(ptr::null(), 0, ptr::null()) };
+        if timer.is_null() {
+            return Err(Error::Win32("CreateWaitableTimerW failed"));
+        }
+        let due: i64 = -10_000 * FRAME_PERIOD_MS as i64;
+        if unsafe { SetWaitableTimer(timer, &due, FRAME_PERIOD_MS, None, ptr::null(), 0) } == 0 {
+            unsafe { CloseHandle(timer) };
+            return Err(Error::Win32("SetWaitableTimer failed"));
+        }
+        let result = self.run_loop(timer);
+        unsafe { CloseHandle(timer) };
+        result
+    }
 
-            if msg.message == WM_APP_DOUBLE_COPY {
-                // File copies are left alone: the hook never intercepts keys,
-                // so software sharing this hotkey still sees both presses.
-                if clipboard::is_file_copy() {
+    fn run_loop(&mut self, timer: HANDLE) -> Result<()> {
+        loop {
+            let wait = unsafe { MsgWaitForMultipleObjects(1, &timer, 0, INFINITE, QS_ALLINPUT) };
+            if wait == WAIT_FAILED {
+                return Err(Error::Win32("MsgWaitForMultipleObjects failed"));
+            }
+            if wait == WAIT_OBJECT_0 {
+                self.windows.state().emit(ShellEvent::Tick);
+                self.check_auto_hide();
+            }
+            // Drain every queued message. Non-queued SendMessage callbacks
+            // (tray) are re-posted by the host wndproc as WM_APP_TRAY_DISPATCH.
+            loop {
+                let mut msg: MSG = unsafe { std::mem::zeroed() };
+                if unsafe { PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) } == 0 {
+                    break;
+                }
+                if msg.message == WM_QUIT {
+                    tracing::info!("message loop ended");
+                    return Ok(());
+                }
+
+                if msg.message == WM_APP_DOUBLE_COPY {
+                    // File copies are left alone: the hook never intercepts keys,
+                    // so software sharing this hotkey still sees both presses.
+                    if clipboard::is_file_copy() {
+                        continue;
+                    }
+                    let text = clipboard::read_unicode_text();
+                    let cursor = cursor_position();
+                    if let Some(text) = text {
+                        self.windows.show_popup(cursor);
+                        self.windows.state().emit(ShellEvent::DoubleCopy { text, cursor });
+                    }
                     continue;
                 }
-                let text = clipboard::read_unicode_text();
-                let cursor = cursor_position();
-                if let Some(text) = text {
-                    self.windows.show_popup(cursor);
-                    self.windows.state().emit(ShellEvent::DoubleCopy { text, cursor });
-                }
-                continue;
-            }
 
-            if msg.message == window::WM_APP_SHELL_ACTION {
-                match msg.wParam {
-                    window::ACTION_HIDE => self.hide_popup(),
-                    window::ACTION_CLICK => {
-                        self.windows.enter_interactive();
-                        let (width, _) = self.windows.state().popup_size;
-                        let x = loword_lparam(msg.lParam);
-                        let y = hiword_lparam(msg.lParam);
-                        let dpi = self.windows.state().dpi;
-                        if let Some(action) = window::action_from_point(x, y, width, dpi) {
-                            // X / minimize hide the lookup popup only; the
-                            // tray icon stays alive. Exit is via the tray menu.
-                            if matches!(action, TopbarAction::MinimizeToTray | TopbarAction::Close) {
-                                self.hide_popup();
-                                continue;
+                if msg.message == window::WM_APP_SHELL_ACTION {
+                    match msg.wParam {
+                        window::ACTION_HIDE => self.hide_popup(),
+                        window::ACTION_CLICK => {
+                            self.windows.enter_interactive();
+                            let (width, _) = self.windows.state().popup_size;
+                            let x = loword_lparam(msg.lParam);
+                            let y = hiword_lparam(msg.lParam);
+                            let dpi = self.windows.state().dpi;
+                            if let Some(action) = window::action_from_point(x, y, width, dpi) {
+                                // X / minimize hide the lookup popup only; the
+                                // tray icon stays alive. Exit is via the tray menu.
+                                if matches!(action, TopbarAction::MinimizeToTray | TopbarAction::Close) {
+                                    self.hide_popup();
+                                    continue;
+                                }
+                                if matches!(action, TopbarAction::Pin) {
+                                    let st = self.windows.state();
+                                    st.pinned = !st.pinned;
+                                    if st.pinned { st.hide_deadline = None; }
+                                    unsafe { InvalidateRect(self.windows.popup, ptr::null(), 0) };
+                                }
+                                self.windows.state().emit(ShellEvent::Topbar(action));
                             }
-                            if matches!(action, TopbarAction::Pin) {
-                                let st = self.windows.state();
-                                st.pinned = !st.pinned;
-                                if st.pinned { st.hide_deadline = None; }
-                                unsafe { InvalidateRect(self.windows.popup, ptr::null(), 0) };
-                            }
-                            self.windows.state().emit(ShellEvent::Topbar(action));
+                            self.windows.state().emit(window::click_event(msg.lParam));
                         }
-                        self.windows.state().emit(window::click_event(msg.lParam));
+                        _ => {}
                     }
-                    _ => {}
+                    continue;
                 }
-                continue;
-            }
 
-            if msg.message == search_box::WM_APP_SEARCH_SUBMIT {
-                let text = search_box::take_submitted();
-                if !text.is_empty() {
-                    self.windows.state().emit(ShellEvent::SearchSubmit { text });
+                if msg.message == search_box::WM_APP_SEARCH_SUBMIT {
+                    let text = search_box::take_submitted();
+                    if !text.is_empty() {
+                        self.windows.state().emit(ShellEvent::SearchSubmit { text });
+                    }
+                    continue;
                 }
-                continue;
-            }
 
-            if msg.message == self.taskbar_created {
-                self.tray.restore();
-                continue;
-            }
-            if msg.message == tray::WM_APP_TRAY_CALLBACK
-                || msg.message == tray::WM_APP_TRAY_DISPATCH
-            {
-                let event = tray::event(msg.lParam);
-                // Docs: wParam holds the anchor only for NIN_SELECT,
-                // NIN_KEYSELECT and mouse messages. For a v4 WM_CONTEXTMENU
-                // callback (HIWORD(lParam) == icon id) it is undefined, so use
-                // the real cursor. The native WM_CONTEXTMENU forwarded by the
-                // host wndproc carries packed coordinates in wParam instead.
-                let at = if event == Some(tray::TrayEvent::ContextMenu)
-                    && ((msg.lParam >> 16) & 0xFFFF) != 0
+                if msg.message == self.taskbar_created {
+                    self.tray.restore();
+                    continue;
+                }
+                if msg.message == tray::WM_APP_TRAY_CALLBACK
+                    || msg.message == tray::WM_APP_TRAY_DISPATCH
                 {
-                    cursor_position()
-                } else {
-                    tray::anchor(msg.wParam).unwrap_or_else(cursor_position)
-                };
-                tracing::info!(event = msg.lParam, x = at.x, y = at.y, "tray callback");
-                match event {
-                    Some(tray::TrayEvent::Select) => {
-                        // Show the popup even without a lookup term; the empty
-                        // state is rendered by entry-render. show_popup is
-                        // idempotent and emits Shown so the host warms up.
-                        tracing::info!(x = at.x, y = at.y, "tray select: showing popup");
-                        self.windows.show_popup(at);
-                        continue;
-                    }
-                    Some(tray::TrayEvent::ContextMenu) => {
-                        match self.tray.show_menu(at) {
-                            Some(id) if id == tray::CMD_SETTINGS => {
-                                self.windows.state().emit(ShellEvent::TraySettings);
-                            }
-                            Some(id) if id == tray::CMD_EXIT => {
-                                self.windows.state().emit(ShellEvent::TrayExit);
-                                break;
-                            }
-                            _ => {}
+                    let event = tray::event(msg.lParam);
+                    // Docs: wParam holds the anchor only for NIN_SELECT,
+                    // NIN_KEYSELECT and mouse messages. For a v4 WM_CONTEXTMENU
+                    // callback (HIWORD(lParam) == icon id) it is undefined, so use
+                    // the real cursor. The native WM_CONTEXTMENU forwarded by the
+                    // host wndproc carries packed coordinates in wParam instead.
+                    let at = if event == Some(tray::TrayEvent::ContextMenu)
+                        && ((msg.lParam >> 16) & 0xFFFF) != 0
+                    {
+                        cursor_position()
+                    } else {
+                        tray::anchor(msg.wParam).unwrap_or_else(cursor_position)
+                    };
+                    tracing::info!(event = msg.lParam, x = at.x, y = at.y, "tray callback");
+                    match event {
+                        Some(tray::TrayEvent::Select) => {
+                            // Show the popup even without a lookup term; the empty
+                            // state is rendered by entry-render. show_popup is
+                            // idempotent and emits Shown so the host warms up.
+                            tracing::info!(x = at.x, y = at.y, "tray select: showing popup");
+                            self.windows.show_popup(at);
+                            continue;
                         }
-                        continue;
+                        Some(tray::TrayEvent::ContextMenu) => {
+                            match self.tray.show_menu(at) {
+                                Some(id) if id == tray::CMD_SETTINGS => {
+                                    self.windows.state().emit(ShellEvent::TraySettings);
+                                }
+                                Some(id) if id == tray::CMD_EXIT => {
+                                    self.windows.state().emit(ShellEvent::TrayExit);
+                                    return Ok(());
+                                }
+                                _ => {}
+                            }
+                            continue;
+                        }
+                        None => {}
                     }
-                    None => {}
+                }
+
+                unsafe {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
                 }
             }
-
-            unsafe {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-            if msg.message == WM_TIMER { self.check_auto_hide(); }
         }
-        Ok(())
     }
 }
 

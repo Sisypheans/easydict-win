@@ -20,15 +20,12 @@ use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, SW_SHOWNORMAL, WM_TIMER,
+    GetClientRect, SW_SHOWNORMAL, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
 };
 use win_shell::{
     DictRow, DictionaryOp, EventSink, SettingsValues, Shell, ShellEvent,
     Theme, TopbarAction, set_search_text, show_settings,
 };
-
-const TIMER_ID: usize = 1;
-const TIMER_MS: u32 = 30;
 
 static HOST_HWND: OnceLock<usize> = OnceLock::new();
 static POPUP_HWND: OnceLock<usize> = OnceLock::new();
@@ -121,15 +118,15 @@ fn popup_client_size() -> (u32, u32) {
 fn view_metrics(config: &storage::Config, dpi: u32, client: (u32, u32)) -> (u32, u32, f64, i32) {
     let zoom = (config.zoom_percent as f64 / 100.0).max(0.5);
     let dpi_scale = dpi.max(48) as f64 / 96.0;
-    // CAPI_View.h: the view size is in page units and the device scale is
-    // "the amount to scale page units to screen pixels". paint.rs blits the
-    // surface 1:1 below the native top bar, so surface = client - topbar.
-    // Zoom changes the page-unit count, never the physical surface size.
+    // Ultralight's CPU surface (BitmapSurface or our DIBSurface) has exactly
+    // the width/height passed to ulCreateView / ulViewResizeWithScale;
+    // device_scale only converts page units into those surface pixels.
+    // Passing physical client pixels makes the surface cover the whole
+    // viewport below the native top bar at any DPI or zoom.
     let scale = (dpi_scale * zoom).max(0.5);
     let top = (46.0 * dpi_scale).round() as i32;
-    let physical_h = (client.1 as i32 - top).max(1) as f64;
-    let width = (client.0 as f64 / scale).round().max(320.0) as u32;
-    let height = (physical_h / scale).round().max(200.0) as u32;
+    let width = client.0.max(1);
+    let height = (client.1 as i32 - top).max(1) as u32;
     (width, height, scale, top)
 }
 
@@ -175,6 +172,9 @@ struct AppSink {
     /// Next WM_PAINT must blit the whole surface: incremental dirty rects
     /// assume the previous frame is still on screen after a resize.
     force_full_paint: bool,
+    /// Mirrors the shell's popup visibility so Tick does not drive the CPU
+    /// renderer at 60 Hz while the popup is hidden.
+    popup_visible: bool,
     last_purge: Instant,
     last_url: String,
     last_url_at: Instant,
@@ -517,11 +517,13 @@ impl EventSink for AppSink {
                 self.submit(text);
             }
             ShellEvent::Shown { .. } => {
+                self.popup_visible = true;
                 self.force_full_paint = true;
                 set_search_text(&self.current_word);
                 self.ensure_host();
             }
             ShellEvent::Hidden => {
+                self.popup_visible = false;
                 // Do not invalidate latest_id here: a translation started by
                 // a click can finish after the popup auto-hides, and the next
                 // lookup must still show that result.
@@ -594,11 +596,31 @@ impl EventSink for AppSink {
             }
             ShellEvent::Repaint { hdc } => {
                 if let Some(host) = self.host.as_mut() {
+                    // Like AppCore's WindowWin::Paint, render on paint so an
+                    // input-driven frame is never delayed until the next tick.
+                    host.update();
                     if self.force_full_paint {
                         self.force_full_paint = false;
                         host.paint_full(hdc, popup_hwnd());
                     } else {
                         host.paint(hdc);
+                    }
+                }
+            }
+            ShellEvent::Tick => {
+                if self.warmup_pending {
+                    self.warmup_pending = false;
+                    if self.config.warm_up_renderer { self.ensure_host(); }
+                }
+                self.poll_results();
+                self.poll_translation();
+                self.poll_urls();
+                if self.popup_visible {
+                    if let Some(host) = self.host.as_mut() {
+                        host.update();
+                        if host.has_dirty() && !popup_hwnd().is_null() {
+                            unsafe { InvalidateRect(popup_hwnd(), std::ptr::null(), 0) };
+                        }
                     }
                 }
             }
@@ -609,34 +631,17 @@ impl EventSink for AppSink {
             ShellEvent::TraySettings => self.open_settings(),
             ShellEvent::TrayExit => tracing::info!("exiting"),
             ShellEvent::Mouse { msg, wparam, lparam } => {
-                if let Some(host) = self.host.as_mut() { host.on_win32_message(msg, wparam, lparam); }
-            }
-        }
-    }
-
-    fn on_host_message(&mut self, msg: u32, _wparam: usize, _lparam: isize) -> bool {
-        if msg == WM_TIMER {
-            if self.warmup_pending {
-                self.warmup_pending = false;
-                if self.config.warm_up_renderer { self.ensure_host(); }
-            }
-            self.poll_results();
-            self.poll_translation();
-            self.poll_urls();
-            if let Some(host) = self.host.as_mut() {
-                host.update();
-                let dirty = unsafe {
-                    let sdk = host.sdk();
-                    let surface = (sdk.ul_view_get_surface)(host.view());
-                    !surface.is_null() && !(sdk.ul_surface_get_dirty_bounds)(surface).is_empty()
-                };
-                if dirty && !popup_hwnd().is_null() {
-                    unsafe { InvalidateRect(popup_hwnd(), std::ptr::null(), 0) };
+                if let Some(host) = self.host.as_mut() {
+                    host.on_win32_message(msg, wparam, lparam);
+                    if msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL {
+                        host.update();
+                        if host.has_dirty() && !popup_hwnd().is_null() {
+                            unsafe { InvalidateRect(popup_hwnd(), std::ptr::null(), 0) };
+                        }
+                    }
                 }
             }
-            return true;
         }
-        false
     }
 }
 
@@ -833,7 +838,8 @@ fn main() -> anyhow::Result<()> {
         online_phase: OnlinePhase::Idle, has_online_engine: online_engine_enabled(&locale),
         locale: locale.clone(),
         history, history_index, active_dict: None,
-        warmup_pending: true, force_full_paint: true, last_purge: Instant::now(),
+        warmup_pending: true, force_full_paint: true, popup_visible: false,
+        last_purge: Instant::now(),
         last_url: String::new(), last_url_at: Instant::now(),
     };
     let mut shell = match Shell::new(Box::new(sink)) {
@@ -849,9 +855,6 @@ fn main() -> anyhow::Result<()> {
     }
     let _ = HOST_HWND.set(shell.host() as usize);
     let _ = POPUP_HWND.set(shell.popup() as usize);
-    unsafe {
-        windows_sys::Win32::UI::WindowsAndMessaging::SetTimer(shell.host(), TIMER_ID, TIMER_MS, None);
-    }
     shell.run()?;
     Ok(())
 }
@@ -869,14 +872,15 @@ mod tests {
         assert_eq!((w as f64 * scale, h as f64 * scale), (920.0, 554.0));
 
         let (w, h, scale, top) = view_metrics(&config, 120, (1150, 750));
-        assert_eq!((w, h, top), (920, 554, 58));
-        assert_eq!(scale, 1.25);
-        // 125% scaling: popup is 1150 physical pixels wide, surface too.
-        assert_eq!((w as f64 * scale).round() as i32, 1150);
+        assert_eq!((w, h, scale, top), (1150, 692, 1.25, 58));
 
-        let (w, _, scale, top) = view_metrics(&config, 192, (1840, 1200));
-        assert_eq!((w, scale, top), (920, 2.0, 92));
-        assert_eq!((w as f64 * scale).round() as i32, 1840);
+        let (w, h, scale, top) = view_metrics(&config, 192, (1840, 1200));
+        assert_eq!((w, h, scale, top), (1840, 1108, 2.0, 92));
+
+        // 150% scaling as observed on the test machine: the surface must
+        // match the physical client area, not be divided by device_scale.
+        let (w, h, scale, top) = view_metrics(&config, 144, (1096, 936));
+        assert_eq!((w, h, scale, top), (1096, 867, 1.5, 69));
     }
 
     #[test]
@@ -884,9 +888,7 @@ mod tests {
         let mut config = storage::Config::default();
         config.zoom_percent = 125;
         let (w, h, scale, _) = view_metrics(&config, 96, (920, 600));
-        assert_eq!((w, h), (736, 443));
-        assert_eq!(scale, 1.25);
-        assert_eq!((w as f64 * scale).round() as i32, 920);
+        assert_eq!((w, h, scale), (920, 554, 1.25));
     }
 
     #[test]

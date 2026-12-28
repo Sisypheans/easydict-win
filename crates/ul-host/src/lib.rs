@@ -5,6 +5,7 @@
 //! (idle warm-up) and the resulting host lives for the process lifetime.
 
 mod bridge;
+mod dib_surface;
 mod paint;
 mod platform;
 mod renderer;

@@ -31,7 +31,8 @@ pub struct UlConfig {
     pub recycle_delay_seconds: f64,
     pub max_heap_size: u32,
     pub idle_gc_enabled: bool,
-    /// Logical view size; the CPU surface is size * device_scale.
+    /// Physical CPU surface / View size, in pixels (also the CSS layout
+    /// viewport divided by `device_scale`).
     pub width: u32,
     pub height: u32,
     pub device_scale: f64,
@@ -52,7 +53,9 @@ impl Default for UlConfig {
             memory_cache_size: 16 * 1024 * 1024,
             min_large_heap_size: 8 * 1024 * 1024,
             override_ram_size: 512 * 1024 * 1024,
-            num_renderer_threads: 1,
+            // AppCore defaults to 8 threads for parallel CPU painting; keep
+            // 4 here to bound memory on an 8 GB / HDD machine.
+            num_renderer_threads: 4,
             recycle_delay_seconds: 4.0,
             max_heap_size: 0,
             idle_gc_enabled: true,
@@ -81,6 +84,7 @@ impl UlHost {
         let sdk = Arc::new(Sdk::load(&config.sdk_dir)?);
         let sdk_root = config.sdk_dir.parent().unwrap_or(&config.sdk_dir).to_path_buf();
         crate::platform::install(Arc::clone(&sdk), sdk_root, config.log_path.clone())?;
+        crate::dib_surface::install(&sdk);
         tracing::info!(version = %sdk.version(), "Ultralight loaded");
 
         let _ = std::fs::create_dir_all(&config.cache_dir);
@@ -143,6 +147,13 @@ impl UlHost {
             (self.sdk.ul_update)(self.renderer);
             (self.sdk.ul_render)(self.renderer);
         }
+    }
+
+    /// Whether the CPU surface has pixels waiting to be presented.
+    pub fn has_dirty(&self) -> bool {
+        let surface = unsafe { (self.sdk.ul_view_get_surface)(self.view) };
+        !surface.is_null()
+            && !unsafe { (self.sdk.ul_surface_get_dirty_bounds)(surface) }.is_empty()
     }
 
     /// Load a fully assembled HTML page. The previous frame stays on the CPU
