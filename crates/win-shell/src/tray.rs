@@ -1,8 +1,13 @@
 //! Tray icon with NOTIFYICON_VERSION_4 and a small context menu.
 //!
-//! The notification area is not a quick-launch surface: per the Windows
-//! design guidelines, lookup is triggered only by double Ctrl+C. The tray
-//! menu therefore exposes just Settings and Exit.
+//! With NOTIFYICON_VERSION_4 the callback message carries the notification
+//! event in LOWORD(lParam) and the icon id in HIWORD(lParam); wParam holds
+//! the screen anchor as packed X/Y coordinates. Earlier versions instead put
+//! the mouse message in lParam and the icon id in wParam.
+//!
+//! Left click (or keyboard selection) opens the lookup popup; the context
+//! menu exposes Settings and Exit. Double Ctrl+C remains the primary lookup
+//! trigger.
 //!
 //! `NOTIFYICONDATAW` is declared locally with the documented C layout so the
 //! version-4 fields are laid out explicitly instead of relying on how a given
@@ -10,7 +15,7 @@
 
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{HWND, POINT};
+use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::HICON;
 use windows_sys::Win32::UI::Shell::{NOTIFYICONDATAW, Shell_NotifyIconW};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -92,15 +97,18 @@ impl TrayIcon {
     }
 
     /// Called when the "TaskbarCreated" broadcast arrives after Explorer restarts.
+    /// The version must be set again: a fresh icon defaults to v0 semantics.
     pub(crate) fn restore(&self) {
-        let data = NotifyIconData::new(self.hwnd, self.icon);
+        let mut data = NotifyIconData::new(self.hwnd, self.icon);
         unsafe { Shell_NotifyIconW(NIM_ADD, data.as_notify_ptr()) };
+        data.version = NOTIFYICON_VERSION_4;
+        unsafe { Shell_NotifyIconW(NIM_SETVERSION, data.as_notify_ptr()) };
     }
 
-    /// Shows the context menu at the cursor. `TPM_RETURNCMD` avoids sending
-    /// WM_COMMAND through the window procedure.
+    /// Shows the context menu at the notification anchor. `TPM_RETURNCMD`
+    /// avoids sending WM_COMMAND through the window procedure.
     /// Returns Some(id) for Settings/Exit.
-    pub(crate) fn show_menu(&self) -> Option<u32> {
+    pub(crate) fn show_menu(&self, anchor: crate::Point) -> Option<u32> {
         let menu = unsafe { CreatePopupMenu() };
         if menu.is_null() {
             return None;
@@ -112,16 +120,17 @@ impl TrayIcon {
             AppendMenuW(menu, 0, CMD_SETTINGS as usize, settings.as_ptr());
             AppendMenuW(menu, 0, CMD_EXIT as usize, exit.as_ptr());
             SetForegroundWindow(self.hwnd);
-            let mut p: POINT = std::mem::zeroed();
-            GetCursorPos(&mut p);
             let cmd = TrackPopupMenuEx(
                 menu,
                 TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                p.x,
-                p.y,
+                anchor.x,
+                anchor.y,
                 self.hwnd,
                 ptr::null_mut(),
             );
+            // The documented workaround for menus owned by a hidden window:
+            // force the menu's modal loop to exit so it cannot stay on screen.
+            PostMessageW(self.hwnd, WM_NULL, 0, 0);
             DestroyMenu(menu);
             match cmd as u32 {
                 CMD_SETTINGS => Some(CMD_SETTINGS),
@@ -146,10 +155,37 @@ pub(crate) fn taskbar_created_message() -> u32 {
     unsafe { RegisterWindowMessageW(name.as_ptr()) }
 }
 
-pub(crate) fn is_right_click(lparam: isize) -> bool {
-    let hi = ((lparam >> 16) & 0xFFFF) as u32;
-    hi == WM_RBUTTONUP || hi == WM_CONTEXTMENU
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrayEvent {
+    /// Left click, or activation with the keyboard.
+    Select,
+    /// Right click: show the context menu.
+    ContextMenu,
 }
 
+/// Decode the NOTIFYICON_VERSION_4 callback: LOWORD(lParam) holds the
+/// notification event, HIWORD(lParam) holds the icon id. Mouse messages in
+/// the WM_MOUSEFIRST..WM_MOUSELAST range can also appear there, and a
+/// native WM_CONTEXTMENU is forwarded by the host window procedure with the
+/// same encoding, so both forms are accepted.
+pub(crate) fn event(lparam: isize) -> Option<TrayEvent> {
+    match (lparam & 0xFFFF) as u32 {
+        NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONUP | WM_LBUTTONDBLCLK => Some(TrayEvent::Select),
+        WM_CONTEXTMENU | WM_RBUTTONUP => Some(TrayEvent::ContextMenu),
+        _ => None,
+    }
+}
+
+/// GET_X_LPARAM / GET_Y_LPARAM for the v4 callback's wParam anchor.
+pub(crate) fn anchor(wparam: usize) -> Option<crate::Point> {
+    let x = (wparam & 0xFFFF) as i16 as i32;
+    let y = ((wparam >> 16) & 0xFFFF) as i16 as i32;
+    if x == 0 && y == 0 { None } else { Some(crate::Point { x, y }) }
+}
+
+const NIN_SELECT: u32 = 0x0400;
+const NIN_KEYSELECT: u32 = 0x0401;
+const WM_LBUTTONUP: u32 = 0x0202;
+const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_RBUTTONUP: u32 = 0x0205;
 const WM_CONTEXTMENU: u32 = 0x007B;

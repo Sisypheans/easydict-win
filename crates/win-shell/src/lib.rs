@@ -201,18 +201,31 @@ impl Shell {
                 self.tray.restore();
                 continue;
             }
-            if msg.message == tray::WM_APP_TRAY_CALLBACK && tray::is_right_click(msg.lParam) {
-                match self.tray.show_menu() {
-                    Some(id) if id == tray::CMD_SETTINGS => {
-                        self.windows.state().emit(ShellEvent::TraySettings);
+            if msg.message == tray::WM_APP_TRAY_CALLBACK {
+                let at = tray::anchor(msg.wParam).unwrap_or_else(cursor_position);
+                match tray::event(msg.lParam) {
+                    Some(tray::TrayEvent::Select) => {
+                        // Show the popup even without a lookup term; the empty
+                        // state is rendered by entry-render. show_popup is
+                        // idempotent and emits Shown so the host warms up.
+                        self.windows.show_popup(at);
+                        continue;
                     }
-                    Some(id) if id == tray::CMD_EXIT => {
-                        self.windows.state().emit(ShellEvent::TrayExit);
-                        break;
+                    Some(tray::TrayEvent::ContextMenu) => {
+                        match self.tray.show_menu(at) {
+                            Some(id) if id == tray::CMD_SETTINGS => {
+                                self.windows.state().emit(ShellEvent::TraySettings);
+                            }
+                            Some(id) if id == tray::CMD_EXIT => {
+                                self.windows.state().emit(ShellEvent::TrayExit);
+                                break;
+                            }
+                            _ => {}
+                        }
+                        continue;
                     }
-                    _ => {}
+                    None => {}
                 }
-                continue;
             }
 
             unsafe {

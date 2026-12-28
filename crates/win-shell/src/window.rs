@@ -330,6 +330,20 @@ unsafe extern "system" fn host_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
             1
         }
+        WM_CONTEXTMENU => {
+            // Windows may deliver a right click on the v4 tray icon as a
+            // native WM_CONTEXTMENU instead of the callback message. Route it
+            // through the same path, keeping the screen coordinates in wParam.
+            unsafe {
+                PostMessageW(
+                    hwnd,
+                    crate::tray::WM_APP_TRAY_CALLBACK,
+                    lparam as usize,
+                    WM_CONTEXTMENU as isize,
+                )
+            };
+            0
+        }
         _ => {
             if !state.is_null() && unsafe { (*state).sink.on_host_message(msg, wparam, lparam) } {
                 return 0;
