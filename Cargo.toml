@@ -1,0 +1,95 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ultralight2-sys",
+    "crates/ul-host",
+    "crates/win-shell",
+    "crates/dict-core",
+    "crates/jp-tokenizer",
+    "crates/entry-render",
+    "crates/storage",
+    "crates/extras",
+    "crates/app",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "GPL-3.0-or-later"
+repository = "local"
+
+[workspace.dependencies]
+# Workspace-internal crates
+ultralight2-sys = { path = "crates/ultralight2-sys" }
+ul-host = { path = "crates/ul-host" }
+win-shell = { path = "crates/win-shell" }
+dict-core = { path = "crates/dict-core" }
+jp-tokenizer = { path = "crates/jp-tokenizer" }
+entry-render = { path = "crates/entry-render" }
+storage = { path = "crates/storage" }
+extras = { path = "crates/extras" }
+
+# Win32 C API. Feature names are verified against windows-sys 0.101 on first check.
+# Features are declared once here and shared by every crate (windows-sys is a
+# declarations-only crate, so the union has no runtime cost).
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-bindgen = "0.104.0"
+bindgen = "0.73.2"
+libloading = "0.9.1"
+
+# Dictionary parsing and Japanese tokenization
+mdictlib = { version = "0.2.8", features = ["lzo"] }
+sudachi = { git = "https://github.com/WorksApplications/sudachi.rs", rev = "5de0410" }
+
+# Persistence and serialization
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "1.2.3"
+
+# Errors, logging, threading
+thiserror = "2.0.27"
+anyhow = "1.0.105"
+tracing = "0.1.45"
+tracing-subscriber = "0.3.24"
+crossbeam-channel = "0.5.17"
+once_cell = "1.21.4"
+
+# Network, archives, HTML extraction, audio
+ureq = "3.6.1"
+zip = "9.10.1"
+scraper = "0.29.0"
+html5ever = "0.40.1"
+rodio = "0.23.0"
+flate2 = "1.2.0"
+memmap2 = "0.9.12"
+
+# Small utilities
+dirs = "7.0.0"
+rfd = "0.18.0"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+# Keep unwinding: every FFI trampoline uses catch_unwind to stop panics
+# from crossing the C ABI boundary into Ultralight's renderer threads.
+panic = "unwind"
+strip = true

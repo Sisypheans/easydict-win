@@ -1,0 +1,227 @@
+//! Native Win32 shell: single instance, hidden host window, tray icon,
+//! always-on-top / no-activate lookup popup, and the double Ctrl+C hotkey.
+//!
+//! This crate owns no business logic. All UI events are delivered to an
+//! `EventSink` implemented by the `app` crate, on the UI thread only.
+
+mod clipboard;
+mod dpi;
+mod hotkey;
+mod theme;
+mod topbar;
+mod tray;
+mod window;
+
+use std::ffi::c_void;
+use std::ptr;
+
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::HDC;
+use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+pub use theme::{ColorTokens, Theme};
+
+use window::Windows;
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("Win32 call failed: {0}")]
+    Win32(&'static str),
+    #[error("another instance is already running")]
+    AlreadyRunning,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopbarAction {
+    Pronounce,
+    Favorite,
+    Pin,
+    Settings,
+    MinimizeToTray,
+    Close,
+}
+
+#[derive(Debug, Clone)]
+pub enum ShellEvent {
+    /// A double Ctrl+C was observed and Unicode text was read from the clipboard.
+    DoubleCopy { text: String, cursor: Point },
+    Shown { anchor: Point },
+    Hidden,
+    /// The user clicked the popup, so it may now accept keyboard/IME input.
+    Interactive,
+    ToggleDrawer,
+    Topbar(TopbarAction),
+    Mouse { msg: u32, wparam: usize, lparam: isize },
+    DpiChanged { dpi: u32 },
+    Repaint { hdc: HDC },
+    ThemeChanged,
+    TraySettings,
+    TrayExit,
+}
+
+/// UI-thread-only event receiver.
+pub trait EventSink: 'static {
+    fn on_event(&mut self, event: ShellEvent);
+
+    /// Optional handling for messages delivered to the hidden host window.
+    /// Return true when the message has been consumed.
+    fn on_host_message(&mut self, _msg: u32, _wparam: usize, _lparam: isize) -> bool {
+        false
+    }
+}
+
+pub(crate) const WM_APP_DOUBLE_COPY: u32 = 0x8000 + 1;
+const ERROR_ALREADY_EXISTS: u32 = 183;
+
+pub struct Shell {
+    _guard: SingleInstance,
+    windows: Windows,
+    tray: tray::TrayIcon,
+    taskbar_created: u32,
+    _hook: hotkey::KeyboardHook,
+}
+
+impl Shell {
+    pub fn new(sink: Box<dyn EventSink>) -> Result<Self> {
+        let guard = SingleInstance::acquire()?;
+        dpi::enable_per_monitor_v2();
+        let windows = Windows::new(sink)?;
+        let tray = tray::TrayIcon::new(windows.host)?;
+        let hook = hotkey::KeyboardHook::install(windows.host)?;
+        let taskbar_created = tray::taskbar_created_message();
+        Ok(Self { _guard: guard, windows, tray, taskbar_created, _hook: hook })
+    }
+
+    pub fn popup(&self) -> *mut c_void {
+        self.windows.popup
+    }
+
+    pub fn host(&self) -> *mut c_void {
+        self.windows.host
+    }
+
+    pub fn show_popup(&mut self, anchor: Point) {
+        self.windows.show_popup(anchor);
+    }
+
+    pub fn hide_popup(&mut self) {
+        self.windows.hide_popup();
+    }
+
+    /// Runs the Win32 message loop until `TrayExit` or `WM_QUIT`.
+    pub fn run(&mut self) -> Result<()> {
+        loop {
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            let ret = unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) };
+            if ret == -1 {
+                return Err(Error::Win32("GetMessageW failed"));
+            }
+            if ret == 0 {
+                break;
+            }
+
+            if msg.message == WM_APP_DOUBLE_COPY {
+                let text = clipboard::read_unicode_text();
+                let cursor = cursor_position();
+                if let Some(text) = text {
+                    self.windows.show_popup(cursor);
+                    self.windows.state().emit(ShellEvent::DoubleCopy { text, cursor });
+                }
+                continue;
+            }
+
+            if msg.message == window::WM_APP_SHELL_ACTION {
+                match msg.wParam {
+                    window::ACTION_HIDE => self.windows.hide_popup(),
+                    window::ACTION_CLICK => {
+                        self.windows.enter_interactive();
+                        let (width, _) = self.windows.state().popup_size;
+                        let x = loword_lparam(msg.lParam);
+                        let y = hiword_lparam(msg.lParam);
+                        let dpi = self.windows.state().dpi;
+                        if let Some(action) = window::action_from_point(x, y, width, dpi) {
+                            self.windows.state().emit(ShellEvent::Topbar(action));
+                        }
+                        self.windows.state().emit(window::click_event(msg.lParam));
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            if msg.message == self.taskbar_created {
+                self.tray.restore();
+                continue;
+            }
+            if msg.message == tray::WM_APP_TRAY_CALLBACK && tray::is_right_click(msg.lParam) {
+                match self.tray.show_menu() {
+                    Some(id) if id == tray::CMD_SETTINGS => {
+                        self.windows.state().emit(ShellEvent::TraySettings);
+                    }
+                    Some(id) if id == tray::CMD_EXIT => {
+                        self.windows.state().emit(ShellEvent::TrayExit);
+                        break;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn cursor_position() -> Point {
+    let mut p: POINT = unsafe { std::mem::zeroed() };
+    unsafe { GetCursorPos(&mut p) };
+    Point { x: p.x, y: p.y }
+}
+
+struct SingleInstance {
+    handle: HANDLE,
+}
+
+impl SingleInstance {
+    fn acquire() -> Result<Self> {
+        let name = window::wide("Local\\EasyDictWin_SingleInstance");
+        let handle = unsafe { CreateMutexW(ptr::null(), 0, name.as_ptr()) };
+        if handle.is_null() {
+            return Err(Error::Win32("CreateMutexW failed"));
+        }
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe { CloseHandle(handle) };
+            return Err(Error::AlreadyRunning);
+        }
+        Ok(Self { handle })
+    }
+}
+
+impl Drop for SingleInstance {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.handle) };
+    }
+}
+
+/// Re-exported for `app` so it can translate raw mouse messages to
+/// Ultralight events without depending on Win32 feature naming here.
+pub fn hiword_lparam(lparam: isize) -> i32 {
+    ((lparam >> 16) & 0xFFFF) as i32
+}
+
+pub fn loword_lparam(lparam: isize) -> i32 {
+    (lparam & 0xFFFF) as i32
+}

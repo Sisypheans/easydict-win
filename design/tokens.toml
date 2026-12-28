@@ -1,0 +1,51 @@
+# Shared design tokens. xtask generates Win32 constants and host-shell style
+# variables from this file at build time. Dictionary HTML/CSS is never injected
+# with these values: they apply to the host shell only.
+
+[radius]
+window = 10          # Reference value for shell drawing; the OS window corner uses DWMWCP_ROUNDSMALL.
+control = 6
+pill = 999
+
+[space]
+xs = 4
+sm = 8
+md = 12
+lg = 20
+
+[motion]
+fast_ms = 120         # Popup show/hide, skeleton delay.
+normal_ms = 180       # Panel switching.
+
+[window]
+width = 920           # Logical pixels, starting size; resizable.
+height = 600
+topbar_height = 46    # In the 44-48 range from the design reference.
+viewport_margin = 14  # In the 12-16 range from the design reference.
+suggest_max_height = 360
+border_alpha_light = 0.09
+border_alpha_dark = 0.11
+
+[settings]
+nav_width = 230       # In the 220-240 range.
+content_max_width = 800
+card_gap = 12
+row_height = 56       # In the 52-64 range.
+
+[zoom]
+levels = [100, 125, 150]
+default = 100
+
+[color.light]
+surface = "#F3F3F3"
+card = "#FFFFFF"
+text = "#1A1A1A"
+text_secondary = "#5C5C5C"
+border = "rgba(0,0,0,0.09)"
+
+[color.dark]
+surface = "#202020"
+card = "#2B2B2B"
+text = "#F3F3F3"
+text_secondary = "#A6A6A6"
+border = "rgba(255,255,255,0.11)"

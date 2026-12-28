@@ -1,0 +1,24 @@
+[package]
+name = "app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "easydict-win"
+path = "src/main.rs"
+
+[dependencies]
+win-shell.workspace = true
+ul-host.workspace = true
+dict-core.workspace = true
+jp-tokenizer.workspace = true
+entry-render.workspace = true
+storage.workspace = true
+extras.workspace = true
+windows-sys.workspace = true
+anyhow.workspace = true
+crossbeam-channel.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

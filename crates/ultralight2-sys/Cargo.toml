@@ -1,0 +1,12 @@
+[package]
+name = "ultralight2-sys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+# bindings.rs is checked in so consumers do not need libclang.
+# Run `cargo xtask gen-bindings` after upgrading the SDK to regenerate it.
+
+[dependencies]
+libloading.workspace = true
+thiserror.workspace = true
