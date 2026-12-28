@@ -54,6 +54,8 @@ pub struct OnlineConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TtsConfig {
+    /// Pronounce a resolved headword automatically after a lookup.
+    pub auto_pronounce: bool,
     /// "off" | "mdd" | "local" | "online"
     pub source: String,
     pub voice: String,
@@ -108,6 +110,7 @@ impl Default for OnlineConfig {
 impl Default for TtsConfig {
     fn default() -> Self {
         Self {
+            auto_pronounce: true,
             source: "mdd".into(),
             voice: String::new(),
             volume: 1.0,

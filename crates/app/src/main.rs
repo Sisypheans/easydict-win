@@ -1,55 +1,388 @@
-//! Application entry point: assembles the Win32 shell with the query thread.
+//! Application entry point: wires the Win32 shell, Ultralight host, dictionary
+//! query thread and the optional modules (Anki, online translation, TTS).
 //!
-//! Skeleton pass: the query thread is a placeholder that will delegate to
-//! `dict-core` / `jp-tokenizer` / `entry-render` in the next pass. Event
-//! routing, lifetimes and the UI-thread-only contract are already in place.
+//! Threading contract: `AppSink` (and the `UlHost` it owns) only ever runs on
+//! the UI thread inside `Shell`'s message loop. Dictionary lookup, Sudachi
+//! tokenization, translation and TTS synthesis run on dedicated background
+//! threads and communicate over bounded-id channels; results older than the
+//! latest request are dropped.
+
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use windows_sys::Win32::UI::WindowsAndMessaging::{SetTimer, WM_TIMER};
-use win_shell::{EventSink, Shell, ShellEvent};
+use dict_core::DictSource;
+use entry_render::{Providers, RenderOptions, Section, escape_html, render};
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
+use windows_sys::Win32::UI::WindowsAndMessaging::{PostQuitMessage, SW_SHOWNORMAL, WM_TIMER};
+use win_shell::{
+    DictItemView, DictRow, DictionaryOp, EventSink, SettingsValues, Shell, ShellEvent,
+    Theme, TopbarAction, set_dict_list_items, show_settings,
+};
 
 const TIMER_ID: usize = 1;
 const TIMER_MS: u32 = 30;
 
-#[derive(Debug)]
-struct QueryRequest {
-    id: u64,
-    text: String,
+static HOST_HWND: OnceLock<usize> = OnceLock::new();
+static POPUP_HWND: OnceLock<usize> = OnceLock::new();
+
+fn host_hwnd() -> *mut c_void { HOST_HWND.get().copied().unwrap_or(0) as *mut c_void }
+fn popup_hwnd() -> *mut c_void { POPUP_HWND.get().copied().unwrap_or(0) as *mut c_void }
+
+/// Virtual `file:///res/...` namespace served by the imported dictionaries.
+struct DictBacking {
+    dicts: Arc<RwLock<Arc<dict_core::DictionarySet>>>,
+}
+
+impl ul_host::ResourceBacking for DictBacking {
+    fn exists(&self, path: &str) -> bool { self.read(path).is_some() }
+    fn read(&self, path: &str) -> Option<Vec<u8>> {
+        let set = self.dicts.read().ok()?;
+        set.resource(path).ok().flatten()
+    }
+}
+
+enum QueryRequest {
+    Lookup { id: u64, text: String, active_dict: Option<u32> },
+    Rebuild { set: Arc<dict_core::DictionarySet>, titles: Vec<(u32, String)> },
 }
 
 #[derive(Debug)]
 struct QueryResult {
     id: u64,
-    html: Option<String>,
+    word: String,
+    sections: Vec<Section>,
+}
+
+#[derive(Debug)]
+struct TranslateRequest { id: u64, text: String }
+
+#[derive(Debug)]
+struct TranslateResult { id: u64, text: Option<String> }
+
+fn sdk_dir() -> PathBuf {
+    let candidates = [
+        storage::install_dir().join("sdk").join("bin"),
+        std::env::current_dir().unwrap_or_default().join("sdk").join("bin"),
+    ];
+    candidates.iter().find(|p| p.is_dir()).cloned().unwrap_or_else(|| candidates[0].clone())
+}
+
+fn build_pronouncer(config: &storage::Config) -> extras::tts::Pronouncer {
+    use extras::tts::{BaiduCredentials, Engine, TtsSettings};
+    let mut settings = TtsSettings::default();
+    settings.auto_pronounce = config.tts.auto_pronounce;
+    settings.volume = config.tts.volume;
+    settings.proxy = if config.online.proxy.is_empty() { None } else { Some(config.online.proxy.clone()) };
+    settings.cache_root = storage::data_dir();
+    let mut languages = std::collections::HashMap::new();
+    let tags = if config.tts.voice.is_empty() { vec!["en-US".to_string()] } else { vec![config.tts.voice.clone()] };
+    for engine in Engine::ALL { languages.insert(engine, tags.clone()); }
+    let order = match config.tts.online_engine.as_str() {
+        "microsoft" => vec![Engine::Microsoft, Engine::Local, Engine::Baidu],
+        "baidu" => vec![Engine::Baidu, Engine::Microsoft, Engine::Local],
+        "local" => vec![Engine::Local, Engine::Microsoft, Engine::Baidu],
+        _ => Engine::ALL.to_vec(),
+    };
+    settings.engine_order = order.clone();
+    settings.enabled_engines = order;
+    settings.languages = languages;
+    settings.baidu = BaiduCredentials::default();
+    extras::tts::Pronouncer::new(settings)
+}
+
+fn view_metrics(config: &storage::Config, dpi: u32) -> (u32, u32, f64, i32) {
+    let zoom = (config.zoom_percent as f64 / 100.0).max(0.5);
+    let dpi_scale = dpi.max(48) as f64 / 96.0;
+    // View width/height are screen pixels (CAPI_View.h ulViewResize); the
+    // device scale maps page units to those pixels, so user zoom changes only
+    // the scale, never the size of the popup or the CPU surface.
+    let width = (920.0 * dpi_scale).round().max(320.0) as u32;
+    let height = (554.0 * dpi_scale).round().max(200.0) as u32;
+    let scale = (dpi_scale * zoom).max(0.5);
+    let top = (46.0 * dpi_scale).round() as i32;
+    (width, height, scale, top)
 }
 
 struct AppSink {
     query_tx: Sender<QueryRequest>,
     result_rx: Receiver<QueryResult>,
+    translate_tx: Sender<TranslateRequest>,
+    translate_rx: Receiver<TranslateResult>,
+    url_rx: Receiver<String>,
     next_id: u64,
     latest_id: u64,
-    theme: win_shell::Theme,
+    theme: Theme,
+    config: storage::Config,
+    db: storage::Db,
+    dicts: Arc<RwLock<Arc<dict_core::DictionarySet>>>,
+    titles: Vec<(u32, String)>,
+    dict_rows: Vec<(i64, bool)>,
+    host: Option<ul_host::UlHost>,
+    dpi: u32,
+    pronouncer: Arc<extras::tts::Pronouncer>,
+    anki_client: extras::anki::Client,
+    current_word: String,
+    current_sections: Vec<Section>,
+    online_text: Option<String>,
+    history: Vec<String>,
+    history_index: usize,
+    active_dict: Option<u32>,
+    warmup_pending: bool,
+    last_purge: Instant,
 }
 
 impl AppSink {
     fn submit(&mut self, text: String) {
+        let cleaned = entry_render::sanitize_selection(&text);
+        if cleaned.is_empty() { return; }
         self.next_id += 1;
         self.latest_id = self.next_id;
-        let _ = self.query_tx.send(QueryRequest { id: self.next_id, text });
+        self.online_text = None;
+        self.current_word = cleaned.clone();
+        let _ = self.query_tx.send(QueryRequest::Lookup {
+            id: self.next_id, text: cleaned, active_dict: self.active_dict,
+        });
     }
 
-    /// Drain completed queries on the UI thread. Stale results are dropped by id.
+    fn ensure_host(&mut self) {
+        if self.host.is_some() { return; }
+        let (width, height, scale, top) = view_metrics(&self.config, self.dpi);
+        let mut cfg = ul_host::UlConfig {
+            sdk_dir: sdk_dir(),
+            cache_dir: storage::data_dir().join("cache"),
+            log_path: storage::data_dir().join("ultralight.log"),
+            width, height, device_scale: scale, viewport_top: top,
+            ..Default::default()
+        };
+        cfg.max_fps = 60;
+        match ul_host::UlHost::new(cfg) {
+            Ok(host) => {
+                ul_host::set_resource_backing(Arc::new(DictBacking { dicts: Arc::clone(&self.dicts) }));
+                tracing::info!(version = %host.sdk().version(), "Ultralight host ready");
+                self.host = Some(host);
+                self.render_current();
+            }
+            Err(e) => tracing::error!(%e, "Ultralight host unavailable"),
+        }
+    }
+
+    /// Rebuild the page on the UI thread from the current sections.
+    fn render_current(&mut self) {
+        let Some(host) = self.host.as_mut() else { return; };
+        let set = self.dicts.read().ok().map(|g| Arc::clone(&g));
+        let css = |dict_id: u32, href: &str| -> Option<String> {
+            let set = set.as_ref()?;
+            set.resource(href).ok().flatten()
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .or_else(|| set.styles(dict_id).into_iter().find(|s| !s.trim().is_empty()))
+        };
+        let js = |dict_id: u32, href: &str| -> Option<String> {
+            let set = set.as_ref()?;
+            set.resource(href).ok().flatten()
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .or_else(|| set.scripts(dict_id).into_iter().find(|s| !s.trim().is_empty()))
+        };
+        let providers = Providers { css: &css, js: &js };
+        let mut html = render(&self.current_sections, &providers, RenderOptions { show_anki_button: false });
+        if let Some(text) = &self.online_text {
+            html = html.replace("</body>", &format!("{}</body>", markdown_html(text)));
+        }
+        if self.config.anki.enabled && !self.current_sections.is_empty() {
+            html = html.replace("</body>", "<div class=\"edc-section\"><a href=\"app://anki\">Add to Anki</a></div></body>");
+        }
+        host.load_html(&html);
+    }
+
     fn poll_results(&mut self) {
         while let Ok(result) = self.result_rx.try_recv() {
-            if result.id != self.latest_id {
-                continue;
+            if result.id != self.latest_id { continue; }
+            self.current_sections = result.sections;
+            self.render_current();
+            if self.current_word.is_empty() { continue; }
+            let _ = self.db.history_add(&result.word);
+            // Navigation re-selects an existing entry instead of appending,
+            // so back/forward stay consistent with the SQLite history.
+            if let Some(pos) = self.history.iter().rposition(|w| w == &result.word) {
+                self.history_index = pos;
+            } else {
+                self.history.push(result.word.clone());
+                self.history_index = self.history.len() - 1;
             }
-            match result.html {
-                Some(html) => tracing::debug!(len = html.len(), "query result ready"),
-                None => tracing::debug!("no entry found"),
+            if self.current_sections.is_empty() {
+                let _ = self.translate_tx.send(TranslateRequest {
+                    id: result.id, text: result.word.clone(),
+                });
+            } else if let Some(dict_title) = self.current_sections.first().map(|s| s.title.as_str()) {
+                self.speak_async(result.word.clone(), Some(dict_title.to_string()), true);
             }
-            // TODO(next pass): hand the HTML to ul-host for rendering.
         }
+    }
+
+    fn poll_translation(&mut self) {
+        while let Ok(result) = self.translate_rx.try_recv() {
+            if result.id != self.latest_id { continue; }
+            if let Some(text) = result.text {
+                self.online_text = Some(text);
+                self.render_current();
+            }
+        }
+    }
+
+    fn poll_urls(&mut self) {
+        while let Ok(url) = self.url_rx.try_recv() {
+            let lower = url.to_ascii_lowercase();
+            if let Some(key) = url.strip_prefix("sound://").or_else(|| url.strip_prefix("entry://")) {
+                if lower.starts_with("sound://") {
+                    let key = key.trim();
+                    if let Ok(set) = self.dicts.read() {
+                        if let Ok(Some(bytes)) = set.resource(key) {
+                            self.pronouncer.play_mdd(&bytes);
+                        } else {
+                            tracing::debug!(%key, "dictionary audio not found");
+                        }
+                    }
+                } else {
+                    self.submit(key.to_string());
+                }
+            } else if lower.starts_with("http://") || lower.starts_with("https://") {
+                let file = to_wide(&url);
+                let open = to_wide("open");
+                unsafe {
+                    ShellExecuteW(host_hwnd(), open.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+                }
+            } else if lower.starts_with("app://anki") {
+                self.add_anki_note();
+            } else if lower.starts_with("app://translate") {
+                let id = self.latest_id;
+                let text = self.current_word.clone();
+                if !text.is_empty() { let _ = self.translate_tx.send(TranslateRequest { id, text }); }
+            }
+        }
+    }
+
+    /// Pronunciation and Anki media upload must never block the UI thread.
+    fn speak_async(&self, word: String, title: Option<String>, auto: bool) {
+        let pronouncer = Arc::clone(&self.pronouncer);
+        std::thread::spawn(move || {
+            let outcome = if auto {
+                pronouncer.auto_speak(&word, title.as_deref())
+            } else {
+                pronouncer.speak_text(&word, title.as_deref())
+            };
+            tracing::debug!(?outcome, "pronounce finished");
+        });
+    }
+
+    fn add_anki_note(&mut self) {
+        let groups: Vec<extras::anki::EntryGroup> = self.current_sections.iter().map(|s| {
+            extras::anki::EntryGroup {
+                dict_title: s.title.clone(), dict_id: s.dict_id.to_string(), entries: s.entries.clone(),
+            }
+        }).collect();
+        let fields = extras::anki::build_multi(&self.current_word, &groups, "", &self.current_word, None);
+        let word = self.current_word.clone();
+        let client = self.anki_client.clone();
+        let pronouncer = Arc::clone(&self.pronouncer);
+        std::thread::spawn(move || {
+            let audio = pronouncer.synthesize_for_anki(&word, None);
+            let owned = audio.map(|a| (format!("easydict-{}.{}", a.tag, a.extension), a.bytes));
+            let attachment = owned.as_ref().map(|(n, b)| (n.as_str(), b.as_slice()));
+            let tags = vec!["easydict".to_string()];
+            match client.add_easydict_note(fields, &tags, attachment) {
+                Ok(id) => tracing::info!(id, "Anki note added"),
+                Err(e) => tracing::warn!(%e, "Anki note failed"),
+            }
+        });
+    }
+
+    /// Capsule list shows every imported MDX document, enabled or not, so a
+    /// click can toggle it in both directions (Android's dictionary picker).
+    fn refresh_dict_views(&mut self) {
+        let docs = self.db.list().unwrap_or_default();
+        let mdx: Vec<_> = docs.iter().filter(|d| d.kind == storage::DocKind::Mdx).collect();
+        self.dict_rows = mdx.iter().map(|d| (d.id, d.enabled)).collect();
+        set_dict_list_items(mdx.iter().map(|d| DictItemView {
+            name: d.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| d.title.clone()),
+            enabled: d.enabled,
+        }).collect());
+    }
+
+    fn rebuild_dicts(&mut self) {
+        let docs = match self.db.list() { Ok(d) => d, Err(e) => { tracing::warn!(%e, "list dictionaries failed"); return; } };
+        match dict_core::open_docs(&docs) {
+            Ok(set) => {
+                let set = Arc::new(set);
+                self.titles = set.titles();
+                if let Ok(mut guard) = self.dicts.write() { *guard = Arc::clone(&set); }
+                let _ = self.query_tx.send(QueryRequest::Rebuild { set, titles: self.titles.clone() });
+                self.refresh_dict_views();
+                ul_host::set_resource_backing(Arc::new(DictBacking { dicts: Arc::clone(&self.dicts) }));
+            }
+            Err(e) => tracing::warn!(%e, "open dictionaries failed"),
+        }
+    }
+
+    fn open_settings(&mut self) {
+        let config = &self.config;
+        let values = SettingsValues {
+            double_click_window_ms: config.double_click_window_ms,
+            zoom_percent: config.zoom_percent,
+            renderer_idle_timeout_seconds: config.renderer_idle_timeout_seconds,
+            warm_up_renderer: config.warm_up_renderer,
+            proxy: config.online.proxy.clone(),
+            anki_endpoint: config.anki.endpoint.clone(),
+            anki_deck: config.anki.deck.clone(),
+            anki_model: config.anki.model.clone(),
+            anki_enabled: config.anki.enabled,
+            volume_percent: (config.tts.volume * 100.0).round() as u32,
+            auto_pronounce: config.tts.auto_pronounce,
+        };
+        let rows: Vec<DictRow> = self.db.list().unwrap_or_default().iter().map(|d| DictRow {
+            id: d.id,
+            name: d.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| d.title.clone()),
+            enabled: d.enabled,
+        }).collect();
+        let result = match show_settings(host_hwnd(), values, rows) {
+            Ok(r) => r,
+            Err(e) => { tracing::warn!(%e, "settings window failed"); return; }
+        };
+        if !result.saved { return; }
+        let v = result.values;
+        let c = &mut self.config;
+        c.double_click_window_ms = v.double_click_window_ms;
+        c.zoom_percent = v.zoom_percent;
+        c.renderer_idle_timeout_seconds = v.renderer_idle_timeout_seconds;
+        c.warm_up_renderer = v.warm_up_renderer;
+        c.online.proxy = v.proxy.clone();
+        c.tts.volume = v.volume_percent as f32 / 100.0;
+        c.tts.auto_pronounce = v.auto_pronounce;
+        c.anki.endpoint = v.anki_endpoint;
+        c.anki.deck = v.anki_deck;
+        c.anki.model = v.anki_model;
+        c.anki.enabled = v.anki_enabled;
+        if let Err(e) = c.save(&storage::config_path()) { tracing::warn!(%e, "save config failed"); }
+        self.anki_client = extras::anki::Client::new(&self.config.anki.endpoint, None);
+        self.pronouncer = Arc::new(build_pronouncer(&self.config));
+        for op in result.operations {
+            let outcome = match op {
+                DictionaryOp::Import(path) => self.db.import(&path).map(|_| ()),
+                DictionaryOp::Remove(id) => self.db.remove(id),
+                DictionaryOp::SetEnabled(id, enabled) => self.db.set_enabled(id, enabled),
+                DictionaryOp::Reorder(ids) => self.db.reorder(&ids),
+            };
+            if let Err(e) = outcome { tracing::warn!(%e, "dictionary operation failed"); }
+        }
+        self.rebuild_dicts();
+        if let Some(host) = self.host.as_mut() {
+            let (w, h, scale, top) = view_metrics(&self.config, self.dpi);
+            host.resize(w, h, scale);
+            host.set_viewport_top(top);
+        }
+        self.render_current();
     }
 }
 
@@ -58,80 +391,307 @@ impl EventSink for AppSink {
         match event {
             ShellEvent::DoubleCopy { text, cursor } => {
                 tracing::debug!(?cursor, "double Ctrl+C");
+                self.ensure_host();
                 self.submit(text);
             }
-            ShellEvent::Shown { .. } => tracing::debug!("popup shown"),
+            ShellEvent::Shown { .. } => self.ensure_host(),
             ShellEvent::Hidden => {
-                // Invalidate in-flight queries by advancing the id.
                 self.latest_id = 0;
-            }
-            ShellEvent::Interactive => tracing::debug!("popup interactive"),
-            ShellEvent::ToggleDrawer => tracing::debug!("toggle drawer"),
-            ShellEvent::Topbar(action) => tracing::debug!(?action, "top bar action"),
-            ShellEvent::TopbarWheel { delta } => tracing::debug!(delta, "switch dictionary source"),
-            ShellEvent::TopbarDrag { dx } => tracing::debug!(dx, "drag dictionary capsule"),
-            ShellEvent::Mouse { msg, .. } => tracing::trace!(msg, "mouse event"),
-            ShellEvent::DpiChanged { dpi } => tracing::debug!(dpi, "dpi changed"),
-            ShellEvent::Repaint { hdc } => {
-                if !hdc.is_null() {
-                    // TODO(next pass): ul-host paints the CPU surface into this DC.
-                    win_shell_topbar_placeholder(hdc);
+                if let Some(host) = self.host.as_mut() {
+                    host.unfocus();
+                    if self.last_purge.elapsed().as_secs() > self.config.renderer_idle_timeout_seconds as u64 {
+                        host.purge_memory();
+                        self.last_purge = Instant::now();
+                    }
                 }
+                self.pronouncer.stop();
+            }
+            ShellEvent::Interactive => { if let Some(host) = self.host.as_mut() { host.focus(); } }
+            ShellEvent::ToggleDrawer => self.open_settings(),
+            ShellEvent::Topbar(action) => match action {
+                TopbarAction::HistoryBack => {
+                    if self.history_index > 0 { self.history_index -= 1; }
+                    if let Some(word) = self.history.get(self.history_index).cloned() { self.submit(word); }
+                }
+                TopbarAction::HistoryForward => {
+                    if self.history_index + 1 < self.history.len() { self.history_index += 1; }
+                    if let Some(word) = self.history.get(self.history_index).cloned() { self.submit(word); }
+                }
+                TopbarAction::DictSource => self.refresh_dict_views(),
+                TopbarAction::Pronounce => {
+                    let word = self.current_word.clone();
+                    let title = self.current_sections.first().map(|s| s.title.clone());
+                    self.speak_async(word, title, false);
+                }
+                TopbarAction::Favorite => {
+                    let word = self.current_word.clone();
+                    if self.db.is_favorite(&word) { let _ = self.db.favorite_remove(&word); }
+                    else { let _ = self.db.favorite_add(&word, None, None); }
+                }
+                TopbarAction::Pin | TopbarAction::Settings => self.open_settings(),
+                TopbarAction::MinimizeToTray | TopbarAction::Close => unsafe { PostQuitMessage(0) },
+            },
+            ShellEvent::TopbarWheel { delta } | ShellEvent::TopbarDrag { dx: delta } => {
+                if self.titles.is_empty() { return; }
+                let current = self.active_dict.and_then(|d| self.titles.iter().position(|t| t.0 == d)).unwrap_or(0);
+                let next = if delta > 0 { (current + 1) % self.titles.len() } else { (current + self.titles.len() - 1) % self.titles.len() };
+                self.active_dict = Some(self.titles[next].0);
+                self.submit(self.current_word.clone());
+            }
+            ShellEvent::DpiChanged { dpi } => {
+                self.dpi = dpi;
+                if let Some(host) = self.host.as_mut() {
+                    let (w, h, scale, top) = view_metrics(&self.config, dpi);
+                    host.resize(w, h, scale);
+                    host.set_viewport_top(top);
+                }
+                self.render_current();
+            }
+            ShellEvent::Repaint { hdc } => {
+                if let Some(host) = self.host.as_mut() { host.paint(hdc); }
             }
             ShellEvent::ThemeChanged => {
-                self.theme = if self.theme.is_dark() {
-                    win_shell::Theme::Light
-                } else {
-                    win_shell::Theme::Dark
-                };
-                tracing::debug!(?self.theme, "theme changed");
+                self.theme = if self.theme.is_dark() { Theme::Light } else { Theme::Dark };
+                self.render_current();
             }
-            ShellEvent::TraySettings => tracing::debug!("open settings"),
-            ShellEvent::TrayExit => tracing::debug!("exit"),
-            ShellEvent::DictToggle { index } => tracing::debug!(index, "toggle dictionary"),
+            ShellEvent::TraySettings => self.open_settings(),
+            ShellEvent::TrayExit => tracing::info!("exiting"),
+            ShellEvent::DictToggle { index } => {
+                if let Some(&(id, enabled)) = self.dict_rows.get(index) {
+                    if let Err(e) = self.db.set_enabled(id, !enabled) {
+                        tracing::warn!(%e, "toggle dictionary failed");
+                    }
+                    self.rebuild_dicts();
+                }
+            }
+            ShellEvent::Mouse { msg, wparam, lparam } => {
+                if let Some(host) = self.host.as_mut() { host.on_win32_message(msg, wparam, lparam); }
+            }
         }
     }
 
     fn on_host_message(&mut self, msg: u32, _wparam: usize, _lparam: isize) -> bool {
         if msg == WM_TIMER {
+            if self.warmup_pending {
+                self.warmup_pending = false;
+                if self.config.warm_up_renderer { self.ensure_host(); }
+            }
             self.poll_results();
+            self.poll_translation();
+            self.poll_urls();
+            if let Some(host) = self.host.as_mut() {
+                host.update();
+                let dirty = unsafe {
+                    let sdk = host.sdk();
+                    let surface = (sdk.ul_view_get_surface)(host.view());
+                    !surface.is_null() && !(sdk.ul_surface_get_dirty_bounds)(surface).is_empty()
+                };
+                if dirty && !popup_hwnd().is_null() {
+                    unsafe { InvalidateRect(popup_hwnd(), std::ptr::null(), 0) };
+                }
+            }
             return true;
         }
         false
     }
 }
 
-/// Placeholder until `ul-host` owns the paint path.
-fn win_shell_topbar_placeholder(_hdc: windows_sys::Win32::Graphics::Gdi::HDC) {}
+fn doc_rows(docs: &[storage::DictDoc]) -> Vec<(i64, bool)> {
+    docs.iter().filter(|d| d.kind == storage::DocKind::Mdx).map(|d| (d.id, d.enabled)).collect()
+}
+
+fn to_wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
+
+/// Minimal Markdown rendering for online translation results.
+fn markdown_html(text: &str) -> String {
+    let mut out = String::from("<div class=\"edc-section\"><div class=\"edc-body\">");
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() { continue; }
+        if let Some(heading) = trimmed.strip_prefix("## ") {
+            out.push_str("<h3>");
+            out.push_str(&escape_html(heading));
+            out.push_str("</h3>");
+        } else {
+            out.push_str("<p>");
+            out.push_str(&escape_html(trimmed));
+            out.push_str("</p>");
+        }
+    }
+    out.push_str("</div></div>");
+    out
+}
 
 fn query_thread(rx: Receiver<QueryRequest>, tx: Sender<QueryResult>) {
+    let mut set: Option<Arc<dict_core::DictionarySet>> = None;
+    let mut titles: Vec<(u32, String)> = Vec::new();
+    let tokenizer = jp_tokenizer::installed(&storage::sudachi_dir())
+        .and_then(|p| jp_tokenizer::JpTokenizer::open(&p).ok());
+    if tokenizer.is_some() { tracing::info!("Sudachi tokenizer ready"); }
     while let Ok(req) = rx.recv() {
-        tracing::debug!(id = req.id, text = %req.text, "query dispatched");
-        // TODO(next pass): dict-core lookup + jp-tokenizer + entry-render.
-        let _ = tx.send(QueryResult { id: req.id, html: None });
+        match req {
+            QueryRequest::Rebuild { set: next, titles: next_titles } => {
+                set = Some(next);
+                titles = next_titles;
+            }
+            QueryRequest::Lookup { id, text, active_dict } => {
+                let head = jp_tokenizer::headword(&text);
+                let word = if head.is_empty() { text.clone() } else { head };
+                let hits = match &set {
+                    Some(s) => match s.lookup(&word) {
+                        Ok(h) if !h.is_empty() => h,
+                        Ok(_) => {
+                            let mut found = Vec::new();
+                            if let Some(tok) = &tokenizer {
+                                for candidate in tok.lookup_candidates(&word).into_iter().take(8) {
+                                    if let Ok(h) = s.lookup(&candidate) {
+                                        if !h.is_empty() { found = h; break; }
+                                    }
+                                }
+                            }
+                            found
+                        }
+                        Err(e) => { tracing::warn!(%e, "dictionary lookup failed"); Vec::new() }
+                    },
+                    None => Vec::new(),
+                };
+                let mut sections: Vec<Section> = Vec::new();
+                for hit in hits {
+                    if active_dict.is_some_and(|d| d != hit.dict_id) { continue; }
+                    let title = titles.iter().find(|t| t.0 == hit.dict_id).map(|t| t.1.clone())
+                        .unwrap_or_else(|| hit.dict_id.to_string());
+                    if let Some(section) = sections.iter_mut().find(|s| s.dict_id == hit.dict_id) {
+                        section.entries.push(hit.html);
+                    } else {
+                        sections.push(Section {
+                            dict_id: hit.dict_id, title, entries: vec![hit.html], plain_text: false,
+                        });
+                    }
+                }
+                let _ = tx.send(QueryResult { id, word, sections });
+            }
+        }
+    }
+}
+
+fn translate_thread(rx: Receiver<TranslateRequest>, tx: Sender<TranslateResult>, config: storage::OnlineConfig, locale: String) {
+    let path = storage::data_dir().join("online_engines.json");
+    let store = match extras::online::EngineStore::open(&path, &locale) {
+        Ok(s) => s,
+        Err(e) => { tracing::warn!(%e, "online engine store unavailable"); return; }
+    };
+    let translator = extras::online::Translator::new(Some(&config.proxy));
+    while let Ok(req) = rx.recv() {
+        let text = translator.translate_first(&store, &req.text, &locale).ok();
+        let _ = tx.send(TranslateResult { id: req.id, text });
     }
 }
 
 fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::DEBUG)
-        .init();
+    tracing_subscriber::fmt().with_max_level(tracing::Level::INFO).init();
+    storage::ensure_data_dir()?;
+    let (config, db) = storage::open_default()?;
+    win_shell::set_double_click_window_ms(config.double_click_window_ms);
 
-    let (request_tx, request_rx) = unbounded::<QueryRequest>();
+    let (query_tx, query_rx) = unbounded::<QueryRequest>();
     let (result_tx, result_rx) = unbounded::<QueryResult>();
-    std::thread::spawn(move || query_thread(request_rx, result_tx));
+    let (translate_tx, translate_rx) = unbounded::<TranslateRequest>();
+    let (translate_result_tx, translate_result_rx) = unbounded::<TranslateResult>();
+    let url_rx = ul_host::subscribe_urls();
 
+    let docs = db.list()?;
+    let set = Arc::new(dict_core::open_docs(&docs).unwrap_or_else(|e| {
+        tracing::warn!(%e, "no dictionaries opened");
+        dict_core::open_docs(&[]).expect("empty dictionary set")
+    }));
+    let titles = set.titles();
+    let dicts = Arc::new(RwLock::new(Arc::clone(&set)));
+    ul_host::set_resource_backing(Arc::new(DictBacking { dicts: Arc::clone(&dicts) }));
+
+    let query_sender = query_tx.clone();
+    std::thread::spawn(move || query_thread(query_rx, result_tx));
+    let online_config = config.online.clone();
+    let locale = match win_shell::system_lang() {
+        win_shell::Lang::ZhCn => "zh".to_string(),
+        win_shell::Lang::En => "en".to_string(),
+    };
+    std::thread::spawn(move || translate_thread(translate_rx, translate_result_tx, online_config, locale));
+    let _ = query_sender.send(QueryRequest::Rebuild { set, titles: titles.clone() });
+
+    let history = db.history_recent(50).unwrap_or_default();
+    let history_index = history.len().saturating_sub(1);
     let sink = AppSink {
-        query_tx: request_tx,
-        result_rx,
-        next_id: 0,
-        latest_id: 0,
-        theme: win_shell::Theme::Light,
+        query_tx, result_rx, translate_tx, translate_rx: translate_result_rx, url_rx,
+        next_id: 0, latest_id: 0, theme: Theme::Light,
+        pronouncer: Arc::new(build_pronouncer(&config)),
+        anki_client: extras::anki::Client::new(&config.anki.endpoint, None),
+        config, db, dicts, titles, dict_rows: doc_rows(&docs),
+        host: None, dpi: 96,
+        current_word: String::new(), current_sections: Vec::new(), online_text: None,
+        history, history_index, active_dict: None,
+        warmup_pending: true, last_purge: Instant::now(),
     };
     let mut shell = Shell::new(Box::new(sink))?;
+    let _ = HOST_HWND.set(shell.host() as usize);
+    let _ = POPUP_HWND.set(shell.popup() as usize);
+    let views: Vec<DictItemView> = docs.iter()
+        .filter(|d| d.kind == storage::DocKind::Mdx)
+        .map(|d| DictItemView {
+            name: d.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| d.title.clone()),
+            enabled: d.enabled,
+        }).collect();
+    set_dict_list_items(views);
     unsafe {
-        SetTimer(shell.host(), TIMER_ID, TIMER_MS, None);
+        windows_sys::Win32::UI::WindowsAndMessaging::SetTimer(shell.host(), TIMER_ID, TIMER_MS, None);
     }
     shell.run()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_metrics_keep_surface_in_physical_pixels() {
+        let config = storage::Config::default();
+        let (w, h, scale, top) = view_metrics(&config, 96);
+        assert_eq!((w, h, top), (920, 554, 46));
+        assert_eq!(scale, 1.0);
+        let (w, h, scale, top) = view_metrics(&config, 192);
+        assert_eq!((w, h, top), (1840, 1108, 92));
+        assert_eq!(scale, 2.0);
+    }
+
+    #[test]
+    fn zoom_changes_logical_size_not_physical_size() {
+        let mut config = storage::Config::default();
+        config.zoom_percent = 125;
+        let (w, h, scale, _) = view_metrics(&config, 96);
+        assert_eq!((w, h), (920, 554));
+        assert_eq!(scale, 1.25);
+    }
+
+    #[test]
+    fn markdown_html_escapes_and_renders_headings() {
+        let html = markdown_html("## Translation\nhello <world>\n\n## Grammar");
+        assert!(html.contains("<h3>Translation</h3>"));
+        assert!(html.contains("hello &lt;world&gt;"));
+        assert!(html.contains("<h3>Grammar</h3>"));
+    }
+
+    #[test]
+    fn doc_rows_only_cover_mdx() {
+        let docs = vec![
+            storage::DictDoc {
+                id: 1, path: PathBuf::from("a.mdx"), title: "A".into(), enabled: true,
+                sort_order: 0, kind: storage::DocKind::Mdx, size_bytes: 10,
+            },
+            storage::DictDoc {
+                id: 2, path: PathBuf::from("a.css"), title: "A".into(), enabled: true,
+                sort_order: 1, kind: storage::DocKind::Css, size_bytes: 10,
+            },
+        ];
+        assert_eq!(doc_rows(&docs), vec![(1, true)]);
+    }
 }
