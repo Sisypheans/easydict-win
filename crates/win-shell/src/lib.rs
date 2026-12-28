@@ -112,6 +112,11 @@ impl Shell {
         let guard = SingleInstance::acquire()?;
         dpi::enable_per_monitor_v2();
         let windows = Windows::new(sink)?;
+        // `Windows` obtains the real per-monitor DPI while creating the host
+        // window; publish it before the first Ultralight host is created so
+        // the view/surface sizes match the popup's physical size on startup.
+        let startup_dpi = windows.state().dpi;
+        windows.state().emit(ShellEvent::DpiChanged { dpi: startup_dpi });
         let tray = tray::TrayIcon::new(windows.host)?;
         let hook = hotkey::KeyboardHook::install(windows.host)?;
         let taskbar_created = tray::taskbar_created_message();

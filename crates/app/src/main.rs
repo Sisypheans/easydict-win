@@ -98,12 +98,14 @@ fn build_pronouncer(config: &storage::Config) -> extras::tts::Pronouncer {
 fn view_metrics(config: &storage::Config, dpi: u32) -> (u32, u32, f64, i32) {
     let zoom = (config.zoom_percent as f64 / 100.0).max(0.5);
     let dpi_scale = dpi.max(48) as f64 / 96.0;
-    // View width/height are screen pixels (CAPI_View.h ulViewResize); the
-    // device scale maps page units to those pixels, so user zoom changes only
-    // the scale, never the size of the popup or the CPU surface.
-    let width = (920.0 * dpi_scale).round().max(320.0) as u32;
-    let height = (554.0 * dpi_scale).round().max(200.0) as u32;
+    // CAPI_View.h: the view size is in page units and the device scale is
+    // "the amount to scale page units to screen pixels". The CPU surface is
+    // therefore (view size * device_scale), and paint.rs blits it 1:1 into
+    // the popup whose physical size is (920, 554) * dpi_scale. Keep that
+    // invariant: zoom changes the page-unit count, never the surface size.
     let scale = (dpi_scale * zoom).max(0.5);
+    let width = (920.0 / zoom).round().max(320.0) as u32;
+    let height = (554.0 / zoom).round().max(200.0) as u32;
     let top = (46.0 * dpi_scale).round() as i32;
     (width, height, scale, top)
 }
@@ -678,18 +680,27 @@ mod tests {
         let (w, h, scale, top) = view_metrics(&config, 96);
         assert_eq!((w, h, top), (920, 554, 46));
         assert_eq!(scale, 1.0);
-        let (w, h, scale, top) = view_metrics(&config, 192);
-        assert_eq!((w, h, top), (1840, 1108, 92));
-        assert_eq!(scale, 2.0);
+        assert_eq!((w as f64 * scale, h as f64 * scale), (920.0, 554.0));
+
+        let (w, h, scale, top) = view_metrics(&config, 120);
+        assert_eq!((w, h, top), (920, 554, 58));
+        assert_eq!(scale, 1.25);
+        // 125% scaling: popup is 1150 physical pixels wide, surface too.
+        assert_eq!((w as f64 * scale).round() as i32, 1150);
+
+        let (w, _, scale, top) = view_metrics(&config, 192);
+        assert_eq!((w, scale, top), (920, 2.0, 92));
+        assert_eq!((w as f64 * scale).round() as i32, 1840);
     }
 
     #[test]
-    fn zoom_changes_logical_size_not_physical_size() {
+    fn zoom_changes_page_units_not_surface_size() {
         let mut config = storage::Config::default();
         config.zoom_percent = 125;
         let (w, h, scale, _) = view_metrics(&config, 96);
-        assert_eq!((w, h), (920, 554));
+        assert_eq!((w, h), (736, 443));
         assert_eq!(scale, 1.25);
+        assert_eq!((w as f64 * scale).round() as i32, 920);
     }
 
     #[test]
