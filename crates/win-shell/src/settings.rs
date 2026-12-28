@@ -4,6 +4,11 @@
 //! value snapshot and returns the operations to apply, so `app` owns SQLite,
 //! config files and the dictionary set. It is modal (nested message loop),
 //! uses only native controls, and never starts a background thread.
+//!
+//! Layout follows GoldenDict-ng's Preferences: a top tab bar, one group box
+//! per page, and a button row pinned to the bottom outside the tab area. All
+//! strings come from `i18n::strings()` (system UI language), and every
+//! coordinate is scaled by the window's per-monitor DPI.
 
 use std::path::PathBuf;
 use std::ptr;
@@ -13,13 +18,19 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::Dialogs::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Controls::{
+    ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, NMHDR, TCIF_TEXT,
+    TCM_GETCURSEL, TCM_INSERTITEMW, TCN_SELCHANGE, TCITEMW, WC_TABCONTROLW,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use crate::i18n::strings;
 use crate::window::{SharedHwnd, wide};
 use crate::{DictItemView, Result};
 
 const CLASS: &str = "EasyDictWinSettings";
+const ID_TABS: u16 = 90;
 const ID_LIST: u16 = 100;
 const ID_IMPORT: u16 = 101;
 const ID_REMOVE: u16 = 102;
@@ -40,6 +51,14 @@ const ID_AUTO_PRONOUNCE: u16 = 302;
 const ID_SAVE: u16 = 400;
 const ID_CANCEL: u16 = 401;
 
+/// Page ids stored in `Control::page`: 0 = always visible, 1..6 = tab index+1.
+const PAGE_DICT: u8 = 1;
+const PAGE_GENERAL: u8 = 2;
+const PAGE_POPUP: u8 = 3;
+const PAGE_AUDIO: u8 = 4;
+const PAGE_NETWORK: u8 = 5;
+const PAGE_ANKI: u8 = 6;
+
 const LB_ADDSTRING: u32 = 0x0180;
 const LB_RESETCONTENT: u32 = 0x0184;
 const LB_SETCURSEL: u32 = 0x0186;
@@ -55,6 +74,13 @@ const BS_AUTOCHECKBOX_U: u32 = BS_AUTOCHECKBOX as u32;
 const LBS_NOTIFY_U: u32 = LBS_NOTIFY as u32;
 const LBS_HASSTRINGS_U: u32 = LBS_HASSTRINGS as u32;
 const ES_AUTOHSCROLL_U: u32 = ES_AUTOHSCROLL as u32;
+
+static DPI: OnceLock<u32> = OnceLock::new();
+
+/// Scale a logical (96 DPI) coordinate to the settings window's DPI.
+fn s(v: i32) -> i32 {
+    crate::dpi::scale_size((v, 0), *DPI.get().unwrap_or(&96)).0
+}
 
 /// Editable settings exposed by the dialog.
 #[derive(Debug, Clone)]
@@ -98,6 +124,7 @@ pub struct SettingsResult {
 struct Control {
     hwnd: SharedHwnd,
     id: u16,
+    page: u8,
 }
 
 struct State {
@@ -106,6 +133,7 @@ struct State {
     rows: Vec<DictRow>,
     operations: Vec<DictionaryOp>,
     values: SettingsValues,
+    active_page: u8,
     done: bool,
     saved: bool,
 }
@@ -123,15 +151,21 @@ fn control(state: &State, id: u16) -> HWND {
 
 /// Show the modal settings window and return the user's choices.
 pub fn show_settings(parent: HWND, values: SettingsValues, rows: Vec<DictRow>) -> Result<SettingsResult> {
+    let _ = DPI.set(crate::dpi::for_window(parent));
+    let icc = INITCOMMONCONTROLSEX {
+        dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+        dwICC: ICC_TAB_CLASSES,
+    };
+    unsafe { InitCommonControlsEx(&icc) };
     let instance = unsafe { GetModuleHandleW(ptr::null()) };
     register_class(instance)?;
-    let title = wide("EasyDict Settings");
+    let title = wide(strings().settings_title);
     let class = wide(CLASS);
     let hwnd = unsafe {
         CreateWindowExW(
             0, class.as_ptr(), title.as_ptr(),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-            CW_USEDEFAULT, CW_USEDEFAULT, 660, 560,
+            CW_USEDEFAULT, CW_USEDEFAULT, s(720), s(560),
             parent, ptr::null_mut(), instance, ptr::null(),
         )
     };
@@ -145,9 +179,11 @@ pub fn show_settings(parent: HWND, values: SettingsValues, rows: Vec<DictRow>) -
         rows,
         operations: Vec::new(),
         values,
+        active_page: 0,
         done: false,
         saved: false,
     });
+    with_state(|st| apply_page(st, 0));
     unsafe {
         EnableWindow(parent, 0);
         ShowWindow(hwnd, SW_SHOW);
@@ -160,7 +196,7 @@ pub fn show_settings(parent: HWND, values: SettingsValues, rows: Vec<DictRow>) -
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        if with_state(|s| s.done).unwrap_or(true) { break; }
+        if with_state(|st| st.done).unwrap_or(true) { break; }
     }
     unsafe {
         DestroyWindow(hwnd);
@@ -173,6 +209,7 @@ pub fn show_settings(parent: HWND, values: SettingsValues, rows: Vec<DictRow>) -
         rows: Vec::new(),
         operations: Vec::new(),
         values: defaults(),
+        active_page: 0,
         done: true,
         saved: false,
     });
@@ -224,80 +261,142 @@ fn center(parent: HWND, hwnd: HWND) {
 }
 
 macro_rules! add {
-    ($out:expr, $parent:expr, $instance:expr, $font:expr, $class:expr, $text:expr, $style:expr, $id:expr, $x:expr, $y:expr, $w:expr, $h:expr) => {{
+    ($out:expr, $parent:expr, $instance:expr, $font:expr, $class:expr, $text:expr, $style:expr, $id:expr, $page:expr, $x:expr, $y:expr, $w:expr, $h:expr) => {{
         let text = wide($text);
         let cls = wide($class);
         let h = unsafe {
-            CreateWindowExW(0, cls.as_ptr(), text.as_ptr(), $style, $x, $y, $w, $h,
+            CreateWindowExW(0, cls.as_ptr(), text.as_ptr(), $style,
+                s($x), s($y), s($w), s($h),
                 $parent, $id as isize as HMENU, $instance, ptr::null())
         };
         if !h.is_null() {
             unsafe { SendMessageW(h, WM_SETFONT, $font as usize, 1) };
-            $out.push(Control { hwnd: SharedHwnd(h), id: $id });
+            $out.push(Control { hwnd: SharedHwnd(h), id: $id, page: $page });
         }
     }};
 }
 
+fn create_tabs(out: &mut Vec<Control>, parent: HWND, instance: HINSTANCE, font: HGDIOBJ) {
+    let empty = wide("");
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0, WC_TABCONTROLW, empty.as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_TABSTOP,
+            s(12), s(12), s(696), s(440),
+            parent, ID_TABS as isize as HMENU, instance, ptr::null(),
+        )
+    };
+    if hwnd.is_null() { return; }
+    unsafe { SendMessageW(hwnd, WM_SETFONT, font as usize, 1) };
+    out.push(Control { hwnd: SharedHwnd(hwnd), id: ID_TABS, page: 0 });
+    let t = strings();
+    for (index, title) in [
+        t.tab_dictionaries, t.tab_general, t.tab_popup,
+        t.tab_audio, t.tab_network, t.tab_anki,
+    ].iter().enumerate() {
+        let mut text = wide(title);
+        let item = TCITEMW {
+            mask: TCIF_TEXT,
+            pszText: text.as_mut_ptr(),
+            ..Default::default()
+        };
+        unsafe { SendMessageW(hwnd, TCM_INSERTITEMW, index, &item as *const _ as isize) };
+    }
+}
+
+/// Tab content coordinates are measured from the settings window's client
+/// origin; the tab control's display area starts just below the tab strip.
 fn create_controls(
     parent: HWND, instance: HINSTANCE, font: HGDIOBJ,
     values: &SettingsValues, rows: &[DictRow],
 ) -> Vec<Control> {
     let mut out = Vec::new();
     let child = WS_CHILD | WS_VISIBLE | WS_TABSTOP;
-    add!(out, parent, instance, font, "BUTTON", "Dictionaries (import is user-driven)",
-        WS_CHILD | WS_VISIBLE | BS_GROUPBOX_U, 0, 12, 10, 630, 250);
+    let group = WS_CHILD | WS_VISIBLE | BS_GROUPBOX_U;
+    let t = strings();
+    create_tabs(&mut out, parent, instance, font);
+
+    // Page 1: dictionaries (list + operations).
+    add!(out, parent, instance, font, "BUTTON", t.group_dictionaries, group, 0, PAGE_DICT, 20, 48, 680, 392);
     add!(out, parent, instance, font, "LISTBOX", "",
-        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | LBS_NOTIFY_U | LBS_HASSTRINGS_U, ID_LIST, 20, 30, 420, 218);
-    add!(out, parent, instance, font, "BUTTON", "Import...", child, ID_IMPORT, 450, 30, 180, 28);
-    add!(out, parent, instance, font, "BUTTON", "Remove", child, ID_REMOVE, 450, 64, 180, 28);
-    add!(out, parent, instance, font, "BUTTON", "Enable / Disable", child, ID_TOGGLE, 450, 98, 180, 28);
-    add!(out, parent, instance, font, "BUTTON", "Move up", child, ID_UP, 450, 132, 180, 28);
-    add!(out, parent, instance, font, "BUTTON", "Move down", child, ID_DOWN, 450, 166, 180, 28);
+        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | LBS_NOTIFY_U | LBS_HASSTRINGS_U | WS_TABSTOP,
+        ID_LIST, PAGE_DICT, 32, 72, 440, 344);
+    for (i, (id, text)) in [
+        (ID_IMPORT, t.btn_import), (ID_REMOVE, t.btn_remove), (ID_TOGGLE, t.btn_toggle),
+        (ID_UP, t.btn_up), (ID_DOWN, t.btn_down),
+    ].iter().enumerate() {
+        add!(out, parent, instance, font, "BUTTON", text, child, *id, PAGE_DICT, 490, 76 + 42 * i as i32, 190, 32);
+    }
 
-    add!(out, parent, instance, font, "BUTTON", "General", WS_CHILD | WS_VISIBLE | BS_GROUPBOX_U, 0, 12, 268, 630, 232);
-    label(&mut out, parent, instance, font, "Double Ctrl+C window (ms)", 20, 292, 200, 20);
-    edit(&mut out, parent, instance, font, ID_DBLCLICK, &values.double_click_window_ms.to_string(), 225, 288, 90, 24);
-    label(&mut out, parent, instance, font, "Zoom (%)", 330, 292, 100, 20);
-    edit(&mut out, parent, instance, font, ID_ZOOM, &values.zoom_percent.to_string(), 435, 288, 70, 24);
-    label(&mut out, parent, instance, font, "Renderer idle timeout (s)", 515, 292, 130, 20);
-    edit(&mut out, parent, instance, font, ID_IDLE, &values.renderer_idle_timeout_seconds.to_string(), 545, 316, 80, 24);
+    // Page 2: general behavior, one label/field pair per row.
+    add!(out, parent, instance, font, "BUTTON", t.group_general, group, 0, PAGE_GENERAL, 20, 48, 680, 392);
+    label(&mut out, parent, instance, font, t.lbl_dblclick, PAGE_GENERAL, 36, 82, 300, 22);
+    edit(&mut out, parent, instance, font, ID_DBLCLICK, &values.double_click_window_ms.to_string(), PAGE_GENERAL, 360, 78, 110, 26);
+    label(&mut out, parent, instance, font, t.lbl_zoom, PAGE_GENERAL, 36, 128, 300, 22);
+    edit(&mut out, parent, instance, font, ID_ZOOM, &values.zoom_percent.to_string(), PAGE_GENERAL, 360, 124, 110, 26);
+    label(&mut out, parent, instance, font, t.lbl_idle, PAGE_GENERAL, 36, 174, 300, 22);
+    edit(&mut out, parent, instance, font, ID_IDLE, &values.renderer_idle_timeout_seconds.to_string(), PAGE_GENERAL, 360, 170, 110, 26);
+    check(&mut out, parent, instance, font, ID_WARMUP, t.chk_warmup, values.warm_up_renderer, PAGE_GENERAL, 36, 220, 300, 24);
 
-    label(&mut out, parent, instance, font, "HTTP proxy", 20, 326, 100, 20);
-    edit(&mut out, parent, instance, font, ID_PROXY, &values.proxy, 130, 322, 375, 24);
-    check(&mut out, parent, instance, font, ID_WARMUP, "Warm up renderer", values.warm_up_renderer, 515, 322, 125, 22);
-    check(&mut out, parent, instance, font, ID_AUTO_PRONOUNCE, "Auto pronounce", values.auto_pronounce, 515, 348, 125, 22);
+    // Page 3: popup behavior (documentation of the mouse-leave / pin policy).
+    add!(out, parent, instance, font, "BUTTON", t.group_popup, group, 0, PAGE_POPUP, 20, 48, 680, 392);
+    label(&mut out, parent, instance, font, t.popup_hint_hide, PAGE_POPUP, 36, 88, 640, 24);
+    label(&mut out, parent, instance, font, t.popup_hint_pin, PAGE_POPUP, 36, 124, 640, 24);
 
-    label(&mut out, parent, instance, font, "AnkiConnect endpoint", 20, 360, 160, 20);
-    edit(&mut out, parent, instance, font, ID_ANKI_ENDPOINT, &values.anki_endpoint, 185, 356, 255, 24);
-    label(&mut out, parent, instance, font, "Deck", 450, 360, 50, 20);
-    edit(&mut out, parent, instance, font, ID_ANKI_DECK, &values.anki_deck, 500, 356, 130, 24);
-    label(&mut out, parent, instance, font, "Note type", 20, 392, 100, 20);
-    edit(&mut out, parent, instance, font, ID_ANKI_MODEL, &values.anki_model, 130, 388, 150, 24);
-    check(&mut out, parent, instance, font, ID_ANKI_ENABLED, "Enable Anki", values.anki_enabled, 290, 390, 120, 22);
-    label(&mut out, parent, instance, font, "TTS volume (%)", 440, 392, 110, 20);
-    edit(&mut out, parent, instance, font, ID_VOLUME, &values.volume_percent.to_string(), 550, 388, 80, 24);
+    // Page 4: audio.
+    add!(out, parent, instance, font, "BUTTON", t.group_audio, group, 0, PAGE_AUDIO, 20, 48, 680, 392);
+    check(&mut out, parent, instance, font, ID_AUTO_PRONOUNCE, t.chk_auto_pronounce, values.auto_pronounce, PAGE_AUDIO, 36, 88, 320, 24);
+    label(&mut out, parent, instance, font, t.lbl_volume, PAGE_AUDIO, 36, 132, 300, 22);
+    edit(&mut out, parent, instance, font, ID_VOLUME, &values.volume_percent.to_string(), PAGE_AUDIO, 360, 128, 110, 26);
 
-    add!(out, parent, instance, font, "BUTTON", "Save", child, ID_SAVE, 430, 510, 100, 30);
-    add!(out, parent, instance, font, "BUTTON", "Cancel", child, ID_CANCEL, 540, 510, 100, 30);
+    // Page 5: network.
+    add!(out, parent, instance, font, "BUTTON", t.group_network, group, 0, PAGE_NETWORK, 20, 48, 680, 392);
+    label(&mut out, parent, instance, font, t.lbl_proxy, PAGE_NETWORK, 36, 88, 200, 22);
+    edit(&mut out, parent, instance, font, ID_PROXY, &values.proxy, PAGE_NETWORK, 36, 116, 620, 26);
+
+    // Page 6: AnkiConnect.
+    add!(out, parent, instance, font, "BUTTON", t.group_anki, group, 0, PAGE_ANKI, 20, 48, 680, 392);
+    check(&mut out, parent, instance, font, ID_ANKI_ENABLED, t.chk_enable_anki, values.anki_enabled, PAGE_ANKI, 36, 82, 320, 24);
+    label(&mut out, parent, instance, font, t.lbl_anki_endpoint, PAGE_ANKI, 36, 128, 300, 22);
+    edit(&mut out, parent, instance, font, ID_ANKI_ENDPOINT, &values.anki_endpoint, PAGE_ANKI, 36, 154, 620, 26);
+    label(&mut out, parent, instance, font, t.lbl_anki_deck, PAGE_ANKI, 36, 200, 300, 22);
+    edit(&mut out, parent, instance, font, ID_ANKI_DECK, &values.anki_deck, PAGE_ANKI, 36, 226, 300, 26);
+    label(&mut out, parent, instance, font, t.lbl_anki_model, PAGE_ANKI, 360, 200, 300, 22);
+    edit(&mut out, parent, instance, font, ID_ANKI_MODEL, &values.anki_model, PAGE_ANKI, 360, 226, 296, 26);
+
+    // Always-visible button row, outside the tab control's display area.
+    add!(out, parent, instance, font, "BUTTON", t.btn_save, child, ID_SAVE, 0, 470, 478, 110, 32);
+    add!(out, parent, instance, font, "BUTTON", t.btn_cancel, child, ID_CANCEL, 0, 590, 478, 110, 32);
 
     let list = out.iter().find(|c| c.id == ID_LIST).map(|c| c.hwnd.0).unwrap_or(ptr::null_mut());
     for row in rows { list_add(list, row); }
     out
 }
 
-fn label(out: &mut Vec<Control>, parent: HWND, instance: HINSTANCE, font: HGDIOBJ, text: &str, x: i32, y: i32, w: i32, h: i32) {
+fn label(out: &mut Vec<Control>, parent: HWND, instance: HINSTANCE, font: HGDIOBJ,
+         text: &str, page: u8, x: i32, y: i32, w: i32, h: i32) {
     // SS_LEFT == 0 (SystemServices feature is not enabled for this crate).
-    add!(out, parent, instance, font, "STATIC", text, WS_CHILD | WS_VISIBLE, 0, x, y, w, h);
+    add!(out, parent, instance, font, "STATIC", text, WS_CHILD | WS_VISIBLE, 0, page, x, y, w, h);
 }
-fn edit(out: &mut Vec<Control>, parent: HWND, instance: HINSTANCE, font: HGDIOBJ, id: u16, text: &str, x: i32, y: i32, w: i32, h: i32) {
-    add!(out, parent, instance, font, "EDIT", text, WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL_U, id, x, y, w, h);
+fn edit(out: &mut Vec<Control>, parent: HWND, instance: HINSTANCE, font: HGDIOBJ,
+        id: u16, text: &str, page: u8, x: i32, y: i32, w: i32, h: i32) {
+    add!(out, parent, instance, font, "EDIT", text, WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL_U, id, page, x, y, w, h);
 }
-fn check(out: &mut Vec<Control>, parent: HWND, instance: HINSTANCE, font: HGDIOBJ, id: u16, text: &str, checked: bool, x: i32, y: i32, w: i32, h: i32) {
-    add!(out, parent, instance, font, "BUTTON", text, WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX_U, id, x, y, w, h);
+fn check(out: &mut Vec<Control>, parent: HWND, instance: HINSTANCE, font: HGDIOBJ,
+         id: u16, text: &str, checked: bool, page: u8, x: i32, y: i32, w: i32, h: i32) {
+    add!(out, parent, instance, font, "BUTTON", text, WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX_U, id, page, x, y, w, h);
     if checked {
         if let Some(hwnd) = out.iter().find(|c| c.id == id).map(|c| c.hwnd.0) {
             unsafe { SendMessageW(hwnd, BM_SETCHECK, BST_CHECKED, 0) };
         }
+    }
+}
+
+fn apply_page(state: &mut State, index: u8) {
+    state.active_page = index;
+    for c in &state.controls {
+        let visible = c.page == 0 || c.page == index + 1;
+        unsafe { ShowWindow(c.hwnd.0, if visible { SW_SHOW } else { SW_HIDE }) };
     }
 }
 
@@ -353,9 +452,9 @@ fn collect_values(state: &State) -> SettingsValues {
 /// Open the native file picker for user-imported dictionary files/directories.
 fn pick_files(parent: HWND) -> Vec<PathBuf> {
     let mut buffer = [0u16; 32 * 1024];
-    let filter: Vec<u16> = "Dictionary files (*.mdx;*.mdd;*.css;*.js)\0*.mdx;*.mdd;*.css;*.js\0All files\0*.*\0\0"
-        .encode_utf16().collect();
-    let title = wide("Import dictionaries");
+    let t = strings();
+    let filter: Vec<u16> = t.import_filter.encode_utf16().collect();
+    let title = wide(t.import_title);
     let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
     ofn.hwndOwner = parent;
@@ -434,7 +533,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     std::panic::catch_unwind(|| unsafe { dispatch(hwnd, msg, wparam, lparam) }).unwrap_or(0)
 }
 
-unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, _lparam: LPARAM) -> LRESULT {
+unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match msg {
             WM_COMMAND => {
@@ -458,12 +557,23 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, _lparam: LPARAM) -> LRE
                 }
                 0
             }
+            WM_NOTIFY => {
+                if lparam != 0 {
+                    let hdr = &*(lparam as *const NMHDR);
+                    if hdr.idFrom == ID_TABS as usize && hdr.code == TCN_SELCHANGE {
+                        let tab = with_state(|s| control(s, ID_TABS)).unwrap_or(ptr::null_mut());
+                        let index = SendMessageW(tab, TCM_GETCURSEL, 0, 0) as u8;
+                        with_state(|s| apply_page(s, index));
+                    }
+                }
+                0
+            }
             WM_CLOSE => {
                 with_state(|s| { s.done = true; });
                 PostQuitMessage(0);
                 0
             }
-            _ => DefWindowProcW(hwnd, msg, wparam, _lparam),
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
 }
@@ -472,4 +582,3 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, _lparam: LPARAM) -> LRE
 pub fn set_dict_list_items(items: Vec<DictItemView>) {
     crate::dict_list::set_items_global(items);
 }
-
