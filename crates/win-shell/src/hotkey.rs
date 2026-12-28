@@ -11,6 +11,7 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use crate::window::SharedHwnd;
 use crate::{Error, Result, WM_APP_DOUBLE_COPY};
 
 const VK_CONTROL: u32 = 0x11;
@@ -24,7 +25,7 @@ const WM_SYSKEYUP_MSG: usize = 0x0105;
 const DOUBLE_CLICK_WINDOW_MS: u32 = 500;
 
 struct HookState {
-    host: HWND,
+    host: SharedHwnd,
     ctrl_down: bool,
     first_at: Option<u32>,
 }
@@ -39,7 +40,7 @@ impl KeyboardHook {
     pub(crate) fn install(host: HWND) -> Result<Self> {
         STATE.get_or_init(|| {
             Mutex::new(HookState {
-                host,
+                host: SharedHwnd(host),
                 ctrl_down: false,
                 first_at: None,
             })
@@ -62,7 +63,7 @@ impl Drop for KeyboardHook {
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // A panic must never unwind out of a Win32 callback.
     let _ = std::panic::catch_unwind(|| {
-        if code >= 0 && !lparam.is_null() {
+        if code >= 0 && lparam != 0 {
             on_key(wparam, unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) });
         }
     });
@@ -110,7 +111,7 @@ fn on_key(wparam: WPARAM, kb: &KBDLLHOOKSTRUCT) {
             // change: an unchanged text clipboard is still valid for lookup.
             // The UI thread decides whether this was a file copy, which
             // belongs to other software sharing this hotkey.
-            unsafe { PostMessageW(st.host, WM_APP_DOUBLE_COPY, 0, 0) };
+            unsafe { PostMessageW(st.host.0, WM_APP_DOUBLE_COPY, 0, 0) };
         }
     }
 }

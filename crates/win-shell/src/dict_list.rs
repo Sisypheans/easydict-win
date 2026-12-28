@@ -14,7 +14,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::{Error, Point, Result};
 use crate::dpi::scale_size;
-use crate::window::wide;
+use crate::window::{SharedHwnd, wide};
 
 pub(crate) const WM_APP_DICT_TOGGLE: u32 = 0x8000 + 6;
 
@@ -27,7 +27,7 @@ pub struct DictItemView {
 struct ListState {
     items: Vec<DictItemView>,
     dpi: u32,
-    host: HWND,
+    host: SharedHwnd,
 }
 
 static STATE: OnceLock<Mutex<ListState>> = OnceLock::new();
@@ -40,7 +40,7 @@ pub(crate) struct DictList {
 
 impl DictList {
     pub(crate) fn new(host: HWND, popup: HWND) -> Result<Self> {
-        let _ = STATE.set(Mutex::new(ListState { items: Vec::new(), dpi: 96, host }));
+        let _ = STATE.set(Mutex::new(ListState { items: Vec::new(), dpi: 96, host: SharedHwnd(host) }));
         let instance = unsafe { GetModuleHandleW(ptr::null()) };
         let class_name = wide(LIST_CLASS);
         let class = WNDCLASSEXW {
@@ -133,7 +133,7 @@ fn row_height(dpi: u32) -> i32 {
 }
 
 fn with_state<R>(f: impl FnOnce(&mut ListState) -> R) -> Option<R> {
-    let guard = STATE.get()?.lock().ok()?;
+    let mut guard = STATE.get()?.lock().ok()?;
     Some(f(&mut *guard))
 }
 
@@ -158,7 +158,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRES
             let row = row_height(dpi);
             let index = (y / row) as usize;
             if let Some(host) = with_state(|s| s.host) {
-                PostMessageW(host, WM_APP_DICT_TOGGLE, index, 0);
+                PostMessageW(host.0, WM_APP_DICT_TOGGLE, index, 0);
             }
             0
         }

@@ -40,10 +40,24 @@ pub(crate) struct ShellState {
 }
 
 impl ShellState {
-    fn emit(&mut self, event: ShellEvent) {
+    pub(crate) fn emit(&mut self, event: ShellEvent) {
         self.sink.on_event(event);
     }
 }
+
+/// A window handle stored in a `static` behind a `Mutex`.
+///
+/// Win32 window handles are process-wide and only used on the thread that owns
+/// the message queue (`PostMessageW` is thread-safe), so sharing the opaque
+/// pointer through a global is sound here.
+#[derive(Clone, Copy)]
+pub(crate) struct SharedHwnd(pub(crate) HWND);
+
+// SAFETY: an HWND is an opaque process-wide identifier, never dereferenced by
+// Rust. All calls made with the stored value are Win32 APIs invoked on the UI
+// thread or explicitly cross-thread-safe (`PostMessageW`).
+unsafe impl Send for SharedHwnd {}
+unsafe impl Sync for SharedHwnd {}
 
 pub(crate) struct Windows {
     pub(crate) host: HWND,
@@ -250,12 +264,14 @@ fn register_class(instance: HINSTANCE, name: &str, proc: WNDPROC) -> Result<()> 
 
 unsafe fn set_round_corners(hwnd: HWND) {
     let pref = DWMWCP_ROUNDSMALL;
-    let _ = DwmSetWindowAttribute(
-        hwnd,
-        DWMWA_WINDOW_CORNER_PREFERENCE,
-        &pref as *const u32 as *const c_void,
-        std::mem::size_of::<u32>() as u32,
-    );
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
 }
 
 fn restore_no_activate(hwnd: HWND) {

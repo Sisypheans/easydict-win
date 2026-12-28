@@ -3,6 +3,9 @@
 **/*.rs.bk
 *.pdb
 
+# Downloaded SDK archives (unpacked into /sdk/, which is ignored too)
+/.downloads/
+
 # Ultralight proprietary SDK binaries and runtime resources.
 # The SDK is downloaded and verified locally; never commit its binaries.
 /sdk/
