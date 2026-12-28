@@ -196,9 +196,14 @@ impl UlHost {
         crate::bridge::dispatch(self, msg, wparam, lparam);
     }
 
-    /// Paint the current CPU surface into the popup's HDC.
+    /// Paint the current CPU surface's dirty rect into the popup's HDC.
     pub fn paint(&mut self, hdc: windows_sys::Win32::Graphics::Gdi::HDC) {
         crate::paint::paint(self, hdc);
+    }
+
+    /// Full-surface repaint after the viewport size changed.
+    pub fn paint_full(&mut self, hdc: windows_sys::Win32::Graphics::Gdi::HDC) {
+        crate::paint::paint_full(self, hdc);
     }
 }
 

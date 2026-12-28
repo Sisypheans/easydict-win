@@ -4,17 +4,37 @@
 //! `StretchDIBits`; no custom `ulPlatformSetSurfaceDefinition`. Ultralight's
 //! default bitmap is BGRA8 (sRGB, premultiplied alpha), which matches a 32bpp
 //! top-down `BI_RGB` DIB: GDI ignores the alpha byte on our opaque popup.
+//!
+//! `ulConfigSetBitmapRowAlignment` defaults to 16 (SSE2), so
+//! `ulBitmapGetRowBytes()` is generally larger than `width * 4`. GDI derives
+//! the row stride from `biWidth * biBitCount` rounded to 4 bytes; describing
+//! the DIB with `biWidth = row_bytes / 4` makes GDI's stride exactly equal to
+//! Ultralight's row pitch, so source x/y coordinates stay in surface pixels
+//! while the trailing padding columns are never drawn.
 
+use std::sync::Once;
+
+use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, SRCCOPY, StretchDIBits, HDC,
+    CreateSolidBrush, DeleteObject, FillRect,
 };
 
 use ultralight2_sys::UL_BITMAP_FORMAT_BGRA8_UNORM_SRGB;
 
 use crate::UlHost;
 
-/// Paint the current CPU surface into the popup's HDC.
-pub fn paint(host: &mut UlHost, hdc: HDC) {
+/// Paint the current CPU surface's dirty rectangle into the popup's HDC.
+pub fn paint(host: &mut UlHost, hdc: HDC) { paint_impl(host, hdc, false); }
+
+/// Repaint the whole surface (used after a resize, DPI change or a fresh
+/// show). Incremental blits rely on the previous frame still being on screen;
+/// after the client rect changed those pixels are stale and must be cleared.
+pub fn paint_full(host: &mut UlHost, hdc: HDC) { paint_impl(host, hdc, true); }
+
+static GEOMETRY_LOGGED: Once = Once::new();
+
+fn paint_impl(host: &mut UlHost, hdc: HDC, full: bool) {
     if hdc.is_null() { return; }
     let sdk = host.sdk();
     let surface = unsafe { (sdk.ul_view_get_surface)(host.view()) };
@@ -22,21 +42,36 @@ pub fn paint(host: &mut UlHost, hdc: HDC) {
     let bitmap = unsafe { (sdk.ul_bitmap_surface_get_bitmap)(surface) };
     if bitmap.is_null() { return; }
 
-    let dirty = unsafe { (sdk.ul_surface_get_dirty_bounds)(surface) };
-    if dirty.is_empty() { return; }
     let format = unsafe { (sdk.ul_bitmap_get_format)(bitmap) };
     let width = unsafe { (sdk.ul_bitmap_get_width)(bitmap) } as i32;
     let height = unsafe { (sdk.ul_bitmap_get_height)(bitmap) } as i32;
-    if format != UL_BITMAP_FORMAT_BGRA8_UNORM_SRGB || width <= 0 || height <= 0 {
-        tracing::warn!(format, "unsupported bitmap format, skipping paint");
+    let row_bytes = unsafe { (sdk.ul_bitmap_get_row_bytes)(bitmap) } as i32;
+    let bpp = unsafe { (sdk.ul_bitmap_get_bpp)(bitmap) } as i32;
+    if format != UL_BITMAP_FORMAT_BGRA8_UNORM_SRGB || width <= 0 || height <= 0
+        || bpp != 4 || row_bytes < width * 4 || row_bytes % 4 != 0
+    {
+        tracing::warn!(format, width, height, row_bytes, bpp, "unsupported bitmap geometry, skipping paint");
         unsafe { (sdk.ul_surface_clear_dirty_bounds)(surface) };
         return;
     }
+    GEOMETRY_LOGGED.call_once(|| {
+        tracing::info!(width, height, row_bytes, bpp, "cpu surface geometry");
+    });
+
+    // A full repaint replaces the whole viewport, including the area that
+    // was exposed by a resize and never covered by a dirty rect.
+    let (mut left, mut top, mut right, mut bottom) = if full {
+        (0, 0, width, height)
+    } else {
+        let dirty = unsafe { (sdk.ul_surface_get_dirty_bounds)(surface) };
+        if dirty.is_empty() { return; }
+        (dirty.left.max(0), dirty.top.max(0), dirty.right.min(width), dirty.bottom.min(height))
+    };
     // Clip the dirty rect to the bitmap in case of a resize race.
-    let left = dirty.left.max(0);
-    let top = dirty.top.max(0);
-    let right = dirty.right.min(width);
-    let bottom = dirty.bottom.min(height);
+    left = left.max(0);
+    top = top.max(0);
+    right = right.min(width);
+    bottom = bottom.min(height);
     if right <= left || bottom <= top {
         unsafe { (sdk.ul_surface_clear_dirty_bounds)(surface) };
         return;
@@ -48,10 +83,22 @@ pub fn paint(host: &mut UlHost, hdc: HDC) {
         return;
     }
 
+    let offset = host.config().viewport_top;
+    if full {
+        // Clear the viewport so no stale frame survives outside the bitmap.
+        let bg = RECT { left: 0, top: offset, right: width, bottom: offset + height };
+        let brush = unsafe { CreateSolidBrush(0x00FF_FFFF) };
+        if !brush.is_null() {
+            unsafe { FillRect(hdc, &bg, brush); DeleteObject(brush) };
+        }
+    }
+
     let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
     info.bmiHeader = BITMAPINFOHEADER {
         biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: width,
+        // Padded width, not the visible width: GDI's 32bpp row stride then
+        // equals Ultralight's row_bytes. Source x stays in visible pixels.
+        biWidth: row_bytes / 4,
         // Negative height = top-down DIB, so ysrc is measured from the top.
         biHeight: -height,
         biPlanes: 1,
@@ -63,7 +110,6 @@ pub fn paint(host: &mut UlHost, hdc: HDC) {
         biClrUsed: 0,
         biClrImportant: 0,
     };
-    let offset = host.config().viewport_top;
     let w = right - left;
     let h = bottom - top;
     let ret = unsafe {
@@ -84,7 +130,7 @@ pub fn paint(host: &mut UlHost, hdc: HDC) {
         )
     };
     if ret == 0 {
-        tracing::debug!("StretchDIBits returned 0 for dirty rect {:?}", dirty);
+        tracing::debug!(left, top, right, bottom, full, "StretchDIBits returned 0");
     }
     unsafe {
         (sdk.ul_bitmap_unlock_pixels)(bitmap);
