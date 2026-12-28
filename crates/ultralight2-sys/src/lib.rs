@@ -121,6 +121,12 @@ pub struct Sdk {
         *mut c_void,
         Option<ULUserDataDestroyCallback>,
     ),
+    pub ul_view_set_begin_loading_callback: unsafe extern "C" fn(
+        ULView,
+        ULBeginLoadingCallback,
+        *mut c_void,
+        Option<ULUserDataDestroyCallback>,
+    ),
 
     // Input events (opaque handles passed by value)
     pub ul_create_mouse_event: unsafe extern "C" fn(c_uint, c_int, c_int, c_uint) -> ULMouseEvent,
@@ -241,6 +247,7 @@ impl Sdk {
                 ul_view_set_max_render_fps: sym!(ultralight, "ulViewSetMaxRenderFps", unsafe extern "C" fn(ULView, c_uint)),
                 ul_view_set_visible: sym!(ultralight, "ulViewSetVisible", unsafe extern "C" fn(ULView, bool)),
                 ul_view_set_change_url_callback: sym!(ultralight, "ulViewSetChangeURLCallback", unsafe extern "C" fn(ULView, ULChangeURLCallback, *mut c_void, Option<ULUserDataDestroyCallback>)),
+                ul_view_set_begin_loading_callback: sym!(ultralight, "ulViewSetBeginLoadingCallback", unsafe extern "C" fn(ULView, ULBeginLoadingCallback, *mut c_void, Option<ULUserDataDestroyCallback>)),
 
                 ul_create_mouse_event: sym!(ultralight, "ulCreateMouseEvent", unsafe extern "C" fn(c_uint, c_int, c_int, c_uint) -> ULMouseEvent),
                 ul_destroy_mouse_event: sym!(ultralight, "ulDestroyMouseEvent", unsafe extern "C" fn(ULMouseEvent)),

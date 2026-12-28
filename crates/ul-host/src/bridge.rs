@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use ultralight2_sys::{
-    Sdk, ULChangeURLCallback, ULString, ULView, UL_KEY_EVENT_CHAR, UL_KEY_EVENT_KEY_UP,
+    Sdk, ULBeginLoadingCallback, ULChangeURLCallback, ULString, ULView, UL_KEY_EVENT_CHAR, UL_KEY_EVENT_KEY_UP,
     UL_KEY_EVENT_RAW_KEY_DOWN, UL_MOUSE_BUTTON_LEFT, UL_MOUSE_BUTTON_MIDDLE,
     UL_MOUSE_BUTTON_NONE, UL_MOUSE_BUTTON_RIGHT, UL_MOUSE_EVENT_DOWN, UL_MOUSE_EVENT_MOVED,
     UL_MOUSE_EVENT_UP, UL_SCROLL_BY_PIXEL,
@@ -57,10 +57,19 @@ pub(crate) fn install_url_hook(host: &UlHost) {
             std::ptr::null_mut(),
             None,
         );
+        // Custom schemes (entry://, sound://, app://translate) may fail to
+        // load in WebCore before OnChangeURL is dispatched. BeginLoading is
+        // the second, documented path that still reports the requested URL.
+        (host.sdk().ul_view_set_begin_loading_callback)(
+            host.view(),
+            begin_loading as ULBeginLoadingCallback,
+            std::ptr::null_mut(),
+            None,
+        );
     }
 }
 
-unsafe extern "C" fn change_url(_user_data: *mut std::ffi::c_void, _view: ULView, url: ULString) {
+fn emit_url(url: ULString) {
     // A panic must never unwind out of a WebCore callback.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let text = URL_SDK
@@ -74,6 +83,20 @@ unsafe extern "C" fn change_url(_user_data: *mut std::ffi::c_void, _view: ULView
             }
         }
     }));
+}
+
+unsafe extern "C" fn change_url(_user_data: *mut std::ffi::c_void, _view: ULView, url: ULString) {
+    emit_url(url);
+}
+
+unsafe extern "C" fn begin_loading(
+    _user_data: *mut std::ffi::c_void,
+    _view: ULView,
+    _frame_id: u64,
+    is_main_frame: bool,
+    url: ULString,
+) {
+    if is_main_frame { emit_url(url); }
 }
 
 /// Convert one raw Win32 message into the matching Ultralight event.
