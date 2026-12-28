@@ -20,11 +20,11 @@ use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, PostQuitMessage, SW_SHOWNORMAL, WM_TIMER,
+    GetClientRect, SW_SHOWNORMAL, WM_TIMER,
 };
 use win_shell::{
-    DictItemView, DictRow, DictionaryOp, EventSink, SettingsValues, Shell, ShellEvent,
-    Theme, TopbarAction, set_dict_list_items, show_settings,
+    DictRow, DictionaryOp, EventSink, SettingsValues, Shell, ShellEvent,
+    Theme, TopbarAction, set_search_text, show_settings,
 };
 
 const TIMER_ID: usize = 1;
@@ -135,9 +135,14 @@ fn view_metrics(config: &storage::Config, dpi: u32, client: (u32, u32)) -> (u32,
 
 /// Keep the Ultralight view in sync with the real popup client rect.
 fn apply_view_metrics(host: &mut ul_host::UlHost, config: &storage::Config, dpi: u32) {
-    let (w, h, scale, top) = view_metrics(config, dpi, popup_client_size());
+    let client = popup_client_size();
+    let (w, h, scale, top) = view_metrics(config, dpi, client);
     host.resize(w, h, scale);
     host.set_viewport_top(top);
+    tracing::info!(
+        dpi, client_w = client.0, client_h = client.1,
+        view_w = w, view_h = h, scale, top, "view metrics"
+    );
 }
 
 struct AppSink {
@@ -153,7 +158,6 @@ struct AppSink {
     db: storage::Db,
     dicts: Arc<RwLock<Arc<dict_core::DictionarySet>>>,
     titles: Vec<(u32, String)>,
-    dict_rows: Vec<(i64, bool)>,
     host: Option<ul_host::UlHost>,
     dpi: u32,
     pronouncer: Arc<extras::tts::Pronouncer>,
@@ -185,6 +189,7 @@ impl AppSink {
         self.online_text = None;
         self.online_phase = OnlinePhase::Idle;
         self.current_word = cleaned.clone();
+        set_search_text(&cleaned);
         let _ = self.query_tx.send(QueryRequest::Lookup {
             id: self.next_id, text: cleaned, active_dict: self.active_dict,
         });
@@ -220,18 +225,18 @@ impl AppSink {
         let set = self.dicts.read().ok().map(|g| Arc::clone(&g));
         let css = |dict_id: u32, href: &str| -> Option<String> {
             let set = set.as_ref()?;
-            set.resource(href).ok().flatten()
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
+            set.stylesheet(dict_id, href)
                 .or_else(|| set.styles(dict_id).into_iter().find(|s| !s.trim().is_empty()))
         };
         let js = |dict_id: u32, href: &str| -> Option<String> {
             let set = set.as_ref()?;
-            set.resource(href).ok().flatten()
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
+            set.script(dict_id, href)
                 .or_else(|| set.scripts(dict_id).into_iter().find(|s| !s.trim().is_empty()))
         };
         let providers = Providers { css: &css, js: &js };
-        let mut html = render(&self.current_sections, &providers, RenderOptions { show_anki_button: false });
+        let mut html = render(&self.current_sections, &providers, RenderOptions {
+            show_anki_button: self.config.anki.enabled,
+        });
         if self.current_sections.is_empty() {
             // Android's EntryActivity.showNotFound / showOnlineResult replace
             // the whole entry view; there is no second "empty" message.
@@ -245,9 +250,6 @@ impl AppSink {
         let mut extra = String::new();
         if let Some(text) = &self.online_text {
             extra.push_str(&markdown_html(text));
-        }
-        if self.config.anki.enabled && !self.current_sections.is_empty() {
-            extra.push_str("<div class=\"edc-section\"><a href=\"app://anki\">Add to Anki</a></div>");
         }
         if !extra.is_empty() {
             html = html.replace("</body>", &format!("{extra}</body>"));
@@ -362,7 +364,10 @@ impl AppSink {
                     ShellExecuteW(host_hwnd(), open.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
                 }
             } else if lower.starts_with("app://anki") {
-                self.add_anki_note();
+                let index = url.split("dict=").nth(1)
+                    .and_then(|s| s.split(['&', '#']).next())
+                    .and_then(|s| s.parse::<usize>().ok());
+                self.add_anki_note(index);
             } else if lower.starts_with("app://translate") {
                 let id = self.latest_id;
                 let text = self.current_word.clone();
@@ -389,13 +394,26 @@ impl AppSink {
         });
     }
 
-    fn add_anki_note(&mut self) {
-        let groups: Vec<extras::anki::EntryGroup> = self.current_sections.iter().map(|s| {
+    /// Android's `AnkiBridge.edAnki(index)`: add only the chosen dictionary's
+    /// entries, keeping that dictionary's stylesheet in the card.
+    fn add_anki_note(&mut self, section_index: Option<usize>) {
+        let chosen: Vec<&Section> = match section_index.and_then(|i| self.current_sections.get(i)) {
+            Some(section) => vec![section],
+            None => self.current_sections.iter().collect(),
+        };
+        let groups: Vec<extras::anki::EntryGroup> = chosen.iter().map(|s| {
             extras::anki::EntryGroup {
                 dict_title: s.title.clone(), dict_id: s.dict_id.to_string(), entries: s.entries.clone(),
             }
         }).collect();
-        let fields = extras::anki::build_multi(&self.current_word, &groups, "", &self.current_word, None);
+        let set = self.dicts.read().ok().map(|g| Arc::clone(&g));
+        let style_provider = move |dict_id: &str, href: &str| -> Option<String> {
+            let set = set.as_ref()?;
+            set.stylesheet(dict_id.parse().unwrap_or(0), href)
+        };
+        let fields = extras::anki::build_multi(
+            &self.current_word, &groups, "", &self.current_word, Some(&style_provider),
+        );
         let word = self.current_word.clone();
         let client = self.anki_client.clone();
         let pronouncer = Arc::clone(&self.pronouncer);
@@ -411,18 +429,6 @@ impl AppSink {
         });
     }
 
-    /// Capsule list shows every imported MDX document, enabled or not, so a
-    /// click can toggle it in both directions (Android's dictionary picker).
-    fn refresh_dict_views(&mut self) {
-        let docs = self.db.list().unwrap_or_default();
-        let mdx: Vec<_> = docs.iter().filter(|d| d.kind == storage::DocKind::Mdx).collect();
-        self.dict_rows = mdx.iter().map(|d| (d.id, d.enabled)).collect();
-        set_dict_list_items(mdx.iter().map(|d| DictItemView {
-            name: d.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| d.title.clone()),
-            enabled: d.enabled,
-        }).collect());
-    }
-
     fn rebuild_dicts(&mut self) {
         let docs = match self.db.list() { Ok(d) => d, Err(e) => { tracing::warn!(%e, "list dictionaries failed"); return; } };
         match dict_core::open_docs(&docs) {
@@ -431,7 +437,6 @@ impl AppSink {
                 self.titles = set.titles();
                 if let Ok(mut guard) = self.dicts.write() { *guard = Arc::clone(&set); }
                 let _ = self.query_tx.send(QueryRequest::Rebuild { set, titles: self.titles.clone() });
-                self.refresh_dict_views();
                 ul_host::set_resource_backing(Arc::new(DictBacking { dicts: Arc::clone(&self.dicts) }));
             }
             Err(e) => tracing::warn!(%e, "open dictionaries failed"),
@@ -511,7 +516,11 @@ impl EventSink for AppSink {
                 self.ensure_host();
                 self.submit(text);
             }
-            ShellEvent::Shown { .. } => { self.force_full_paint = true; self.ensure_host(); }
+            ShellEvent::Shown { .. } => {
+                self.force_full_paint = true;
+                set_search_text(&self.current_word);
+                self.ensure_host();
+            }
             ShellEvent::Hidden => {
                 // Do not invalidate latest_id here: a translation started by
                 // a click can finish after the popup auto-hides, and the next
@@ -536,7 +545,6 @@ impl EventSink for AppSink {
                     if self.history_index + 1 < self.history.len() { self.history_index += 1; }
                     if let Some(word) = self.history.get(self.history_index).cloned() { self.submit(word); }
                 }
-                TopbarAction::DictSource => self.refresh_dict_views(),
                 TopbarAction::Pronounce => {
                     let word = self.current_word.clone();
                     let title = self.current_sections.first().map(|s| s.title.clone());
@@ -550,21 +558,24 @@ impl EventSink for AppSink {
                 // Pin state is owned by the shell (it gates WM_MOUSELEAVE).
                 TopbarAction::Pin => tracing::debug!("pin toggled"),
                 TopbarAction::Settings => self.open_settings(),
-                TopbarAction::MinimizeToTray | TopbarAction::Close => unsafe { PostQuitMessage(0) },
+                // Handled by the shell as a popup hide; reaching here means
+                // an unexpected path, so log instead of exiting the process.
+                TopbarAction::MinimizeToTray | TopbarAction::Close => {
+                    tracing::debug!("topbar close/minimize ignored in app sink");
+                }
             },
-            ShellEvent::TopbarWheel { delta } | ShellEvent::TopbarDrag { dx: delta } => {
-                if self.titles.is_empty() { return; }
-                let current = self.active_dict.and_then(|d| self.titles.iter().position(|t| t.0 == d)).unwrap_or(0);
-                let next = if delta > 0 { (current + 1) % self.titles.len() } else { (current + self.titles.len() - 1) % self.titles.len() };
-                self.active_dict = Some(self.titles[next].0);
-                self.submit(self.current_word.clone());
-            }
+            ShellEvent::SearchSubmit { text } => self.submit(text),
             ShellEvent::Resized { .. } => {
                 self.force_full_paint = true;
                 if let Some(host) = self.host.as_mut() {
+                    // Ultralight reflows the existing page on view resize;
+                    // reloading HTML on every WM_SIZE step is expensive and
+                    // disturbs the WebCore surface while resizing.
                     apply_view_metrics(host, &self.config, self.dpi);
+                    // Force the CPU surface to be reallocated at the new size
+                    // before the next WM_PAINT blits it.
+                    host.update();
                 }
-                self.render_current();
             }
             ShellEvent::SizeCommitted => {
                 let (w, h) = popup_client_size();
@@ -580,13 +591,12 @@ impl EventSink for AppSink {
                 if let Some(host) = self.host.as_mut() {
                     apply_view_metrics(host, &self.config, dpi);
                 }
-                self.render_current();
             }
             ShellEvent::Repaint { hdc } => {
                 if let Some(host) = self.host.as_mut() {
                     if self.force_full_paint {
                         self.force_full_paint = false;
-                        host.paint_full(hdc);
+                        host.paint_full(hdc, popup_hwnd());
                     } else {
                         host.paint(hdc);
                     }
@@ -598,14 +608,6 @@ impl EventSink for AppSink {
             }
             ShellEvent::TraySettings => self.open_settings(),
             ShellEvent::TrayExit => tracing::info!("exiting"),
-            ShellEvent::DictToggle { index } => {
-                if let Some(&(id, enabled)) = self.dict_rows.get(index) {
-                    if let Err(e) = self.db.set_enabled(id, !enabled) {
-                        tracing::warn!(%e, "toggle dictionary failed");
-                    }
-                    self.rebuild_dicts();
-                }
-            }
             ShellEvent::Mouse { msg, wparam, lparam } => {
                 if let Some(host) = self.host.as_mut() { host.on_win32_message(msg, wparam, lparam); }
             }
@@ -636,10 +638,6 @@ impl EventSink for AppSink {
         }
         false
     }
-}
-
-fn doc_rows(docs: &[storage::DictDoc]) -> Vec<(i64, bool)> {
-    docs.iter().filter(|d| d.kind == storage::DocKind::Mdx).map(|d| (d.id, d.enabled)).collect()
 }
 
 /// Rows for the settings dictionary manager: MDX only, in database order.
@@ -829,7 +827,7 @@ fn main() -> anyhow::Result<()> {
         next_id: 0, latest_id: 0, theme: Theme::Light,
         pronouncer: Arc::new(build_pronouncer(&config)),
         anki_client: extras::anki::Client::new(&config.anki.endpoint, None),
-        config, db, dicts, titles, dict_rows: doc_rows(&docs),
+        config, db, dicts, titles,
         host: None, dpi: 96,
         current_word: String::new(), current_sections: Vec::new(), online_text: None,
         online_phase: OnlinePhase::Idle, has_online_engine: online_engine_enabled(&locale),
@@ -838,20 +836,19 @@ fn main() -> anyhow::Result<()> {
         warmup_pending: true, force_full_paint: true, last_purge: Instant::now(),
         last_url: String::new(), last_url_at: Instant::now(),
     };
-    let mut shell = Shell::new(Box::new(sink))?;
+    let mut shell = match Shell::new(Box::new(sink)) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(%e, "shell startup failed (single instance or Win32 error)");
+            return Err(e.into());
+        }
+    };
     // Only the size is persisted; the position always follows the cursor.
     if saved_size.0 > 0 && saved_size.1 > 0 {
         shell.set_popup_size(saved_size.0, saved_size.1);
     }
     let _ = HOST_HWND.set(shell.host() as usize);
     let _ = POPUP_HWND.set(shell.popup() as usize);
-    let views: Vec<DictItemView> = docs.iter()
-        .filter(|d| d.kind == storage::DocKind::Mdx)
-        .map(|d| DictItemView {
-            name: d.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| d.title.clone()),
-            enabled: d.enabled,
-        }).collect();
-    set_dict_list_items(views);
     unsafe {
         windows_sys::Win32::UI::WindowsAndMessaging::SetTimer(shell.host(), TIMER_ID, TIMER_MS, None);
     }
@@ -912,7 +909,6 @@ mod tests {
                 sort_order: 1, kind: storage::DocKind::Css, size_bytes: 10,
             },
         ];
-        assert_eq!(doc_rows(&docs), vec![(1, true)]);
         let rows = dictionary_rows(&docs);
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].id, rows[0].name.as_str()), (1, "a.mdx"));
