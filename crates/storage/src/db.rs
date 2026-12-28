@@ -141,6 +141,50 @@ impl Db {
         Ok(())
     }
 
+    /// Remove an MDX dictionary together with its companion resource rows.
+    /// Association mirrors dict_core's `Dictionary::open` and Android's
+    /// `mddParts`/`baseName`: same directory, same base name (including
+    /// `.N.mdd` parts), or a base name derived from the MDX stem.
+    pub fn remove_with_resources(&self, id: i64) -> Result<usize, Error> {
+        let conn = self.conn.lock().map_err(|_| Error::Config("db lock poisoned".into()))?;
+        let main: Option<(String, String)> = conn
+            .query_row("SELECT path,kind FROM dictionaries WHERE id=?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .ok();
+        let Some((main_path, kind)) = main else { return Ok(0); };
+        if kind != "mdx" {
+            return Ok(conn.execute("DELETE FROM dictionaries WHERE id=?1", [id])?);
+        }
+        let path = PathBuf::from(&main_path);
+        let stem = base_name(&path);
+        let dir = path.parent().map(Path::to_path_buf);
+        let mut stmt = conn.prepare("SELECT id,path,kind FROM dictionaries")?;
+        let others: Vec<(i64, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+        let mut ids = vec![id];
+        for (oid, other_path, other_kind) in others {
+            if oid == id { continue; }
+            let other = PathBuf::from(&other_path);
+            if other.parent().map(Path::to_path_buf) != dir { continue; }
+            let ostem = base_name(&other);
+            let companion = match other_kind.as_str() {
+                "mdd" => ostem == stem || ostem.starts_with(&format!("{stem}.")),
+                "css" | "js" => ostem == stem || ostem.contains(&stem),
+                _ => false,
+            };
+            if companion { ids.push(oid); }
+        }
+        let mut removed = 0;
+        for oid in ids {
+            removed += conn.execute("DELETE FROM dictionaries WHERE id=?1", [oid])?;
+        }
+        Ok(removed)
+    }
+
     /// Reorder after a drag in the dictionary manager.
     pub fn reorder(&self, ids: &[i64]) -> Result<(), Error> {
         let mut conn = self.conn.lock().map_err(|_| Error::Config("db lock poisoned".into()))?;
@@ -216,6 +260,23 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Error> {
     Ok(())
 }
 
+/// `朗文.1.mdd` -> `朗文`, `新世纪英汉大词典-final.mdx` -> `新世纪英汉大词典-final`.
+/// Same mechanism as dict_core::mdict::base_name (Android's MDD_PART regex).
+pub fn base_name(p: &Path) -> String {
+    let mut s = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let lower = s.to_ascii_lowercase();
+    if lower.ends_with(".mdd") {
+        s.truncate(s.len() - 4);
+        let tail = s.rsplit('.').next().unwrap_or("");
+        if tail.chars().all(|c| c.is_ascii_digit()) && !tail.is_empty() {
+            s.truncate(s.len() - tail.len() - 1);
+        }
+    } else if let Some(pos) = s.rfind('.') {
+        s.truncate(pos);
+    }
+    s
+}
+
 fn kind_of(p: &Path) -> Option<DocKind> {
     let ext = p.extension()?.to_string_lossy().to_ascii_lowercase();
     match ext.as_str() {
@@ -251,5 +312,33 @@ mod tests {
         db.favorite_remove("hello").unwrap();
         assert!(!db.is_favorite("hello"));
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn base_name_strips_extensions_and_mdd_parts() {
+        assert_eq!(base_name(Path::new("朗文.1.mdd")), "朗文");
+        assert_eq!(base_name(Path::new("朗文.mdd")), "朗文");
+        assert_eq!(base_name(Path::new("新世纪英汉大词典-final.mdx")), "新世纪英汉大词典-final");
+        assert_eq!(base_name(Path::new("dict.style.css")), "dict.style");
+    }
+
+    #[test]
+    fn removal_clears_companion_resource_rows_only() {
+        let dir = std::env::temp_dir().join(format!("ed-import-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        for name in ["A.mdx", "A.mdd", "A.1.mdd", "A.css", "A.js", "B.mdx", "B.css"] {
+            let _ = std::fs::write(dir.join(name), b"x");
+        }
+        let p = dir.join("test.db");
+        let _ = std::fs::remove_file(&p);
+        let db = Db::open(&p).unwrap();
+        for name in ["A.mdx", "A.mdd", "A.1.mdd", "A.css", "A.js", "B.mdx", "B.css"] {
+            db.import(&dir.join(name)).unwrap();
+        }
+        let id = db.list().unwrap().into_iter().find(|d| d.kind == DocKind::Mdx).unwrap().id;
+        assert_eq!(db.remove_with_resources(id).unwrap(), 5);
+        assert_eq!(db.list().unwrap().len(), 2);
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

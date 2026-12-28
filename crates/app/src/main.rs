@@ -168,6 +168,9 @@ struct AppSink {
     history_index: usize,
     active_dict: Option<u32>,
     warmup_pending: bool,
+    /// Next WM_PAINT must blit the whole surface: incremental dirty rects
+    /// assume the previous frame is still on screen after a resize.
+    force_full_paint: bool,
     last_purge: Instant,
     last_url: String,
     last_url_at: Instant,
@@ -203,6 +206,7 @@ impl AppSink {
                 ul_host::set_resource_backing(Arc::new(DictBacking { dicts: Arc::clone(&self.dicts) }));
                 tracing::info!(version = %host.sdk().version(), "Ultralight host ready");
                 self.host = Some(host);
+                self.force_full_paint = true;
                 self.render_current();
             }
             Err(e) => tracing::error!(%e, "Ultralight host unavailable"),
@@ -450,11 +454,10 @@ impl AppSink {
             auto_pronounce: config.tts.auto_pronounce,
             online_engine_enabled: self.has_online_engine,
         };
-        let rows: Vec<DictRow> = self.db.list().unwrap_or_default().iter().map(|d| DictRow {
-            id: d.id,
-            name: d.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| d.title.clone()),
-            enabled: d.enabled,
-        }).collect();
+        // Android's DictionaryManager.list() filters out resources,
+        // stylesheets and scripts: one row in the manager is one MDX, with
+        // its .mdd/.css/.js companions attached by base name.
+        let rows = dictionary_rows(&self.db.list().unwrap_or_default());
         let result = match show_settings(host_hwnd(), values, rows) {
             Ok(r) => r,
             Err(e) => { tracing::warn!(%e, "settings window failed"); return; }
@@ -485,7 +488,7 @@ impl AppSink {
         for op in result.operations {
             let outcome = match op {
                 DictionaryOp::Import(path) => self.db.import(&path).map(|_| ()),
-                DictionaryOp::Remove(id) => self.db.remove(id),
+                DictionaryOp::Remove(id) => self.db.remove_with_resources(id).map(|_| ()),
                 DictionaryOp::SetEnabled(id, enabled) => self.db.set_enabled(id, enabled),
                 DictionaryOp::Reorder(ids) => self.db.reorder(&ids),
             };
@@ -495,6 +498,7 @@ impl AppSink {
         if let Some(host) = self.host.as_mut() {
             apply_view_metrics(host, &self.config, self.dpi);
         }
+        self.force_full_paint = true;
         self.render_current();
     }
 }
@@ -507,7 +511,7 @@ impl EventSink for AppSink {
                 self.ensure_host();
                 self.submit(text);
             }
-            ShellEvent::Shown { .. } => self.ensure_host(),
+            ShellEvent::Shown { .. } => { self.force_full_paint = true; self.ensure_host(); }
             ShellEvent::Hidden => {
                 // Do not invalidate latest_id here: a translation started by
                 // a click can finish after the popup auto-hides, and the next
@@ -556,6 +560,7 @@ impl EventSink for AppSink {
                 self.submit(self.current_word.clone());
             }
             ShellEvent::Resized { .. } => {
+                self.force_full_paint = true;
                 if let Some(host) = self.host.as_mut() {
                     apply_view_metrics(host, &self.config, self.dpi);
                 }
@@ -571,13 +576,21 @@ impl EventSink for AppSink {
             }
             ShellEvent::DpiChanged { dpi } => {
                 self.dpi = dpi;
+                self.force_full_paint = true;
                 if let Some(host) = self.host.as_mut() {
                     apply_view_metrics(host, &self.config, dpi);
                 }
                 self.render_current();
             }
             ShellEvent::Repaint { hdc } => {
-                if let Some(host) = self.host.as_mut() { host.paint(hdc); }
+                if let Some(host) = self.host.as_mut() {
+                    if self.force_full_paint {
+                        self.force_full_paint = false;
+                        host.paint_full(hdc);
+                    } else {
+                        host.paint(hdc);
+                    }
+                }
             }
             ShellEvent::ThemeChanged => {
                 self.theme = if self.theme.is_dark() { Theme::Light } else { Theme::Dark };
@@ -627,6 +640,15 @@ impl EventSink for AppSink {
 
 fn doc_rows(docs: &[storage::DictDoc]) -> Vec<(i64, bool)> {
     docs.iter().filter(|d| d.kind == storage::DocKind::Mdx).map(|d| (d.id, d.enabled)).collect()
+}
+
+/// Rows for the settings dictionary manager: MDX only, in database order.
+fn dictionary_rows(docs: &[storage::DictDoc]) -> Vec<DictRow> {
+    docs.iter().filter(|d| d.kind == storage::DocKind::Mdx).map(|d| DictRow {
+        id: d.id,
+        name: d.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| d.title.clone()),
+        enabled: d.enabled,
+    }).collect()
 }
 
 fn to_wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
@@ -813,7 +835,7 @@ fn main() -> anyhow::Result<()> {
         online_phase: OnlinePhase::Idle, has_online_engine: online_engine_enabled(&locale),
         locale: locale.clone(),
         history, history_index, active_dict: None,
-        warmup_pending: true, last_purge: Instant::now(),
+        warmup_pending: true, force_full_paint: true, last_purge: Instant::now(),
         last_url: String::new(), last_url_at: Instant::now(),
     };
     let mut shell = Shell::new(Box::new(sink))?;
@@ -891,5 +913,8 @@ mod tests {
             },
         ];
         assert_eq!(doc_rows(&docs), vec![(1, true)]);
+        let rows = dictionary_rows(&docs);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].id, rows[0].name.as_str()), (1, "a.mdx"));
     }
 }
