@@ -1,27 +1,32 @@
-//! Minimal hand-written subset of the Ultralight 2.0 C API.
+//! Hand-written subset of the Ultralight 2.0 C ABI types and enum values.
 //!
-//! Verified against the official 2.0 Doxygen header source pages (Config,
-//! Platform, Renderer, View, Surface, FileSystem, Buffer). This file is
-//! checked in so ordinary builds do not need libclang. Once the 2.0.0-beta.3
-//! SDK archive is unpacked, `cargo xtask gen-bindings` replaces it with a
-//! full bindgen output; the FFI surface below must then be re-checked.
+//! Every declaration here was checked against the unpacked 2.0.0-beta.3 SDK
+//! headers in `sdk/include/Ultralight/CAPI/` and `sdk/include/AppCore/CAPI.h`.
+//! Functions are resolved at runtime by `libloading` (see `lib.rs`); this file
+//! deliberately declares no `extern` block so there is exactly one source of
+//! truth for signatures.
 
 #![allow(non_camel_case_types, dead_code)]
 
-use std::ffi::{c_char, c_double, c_uint, c_void};
+use std::ffi::c_void;
 
 pub type ULConfig = *mut c_void;
 pub type ULRenderer = *mut c_void;
 pub type ULView = *mut c_void;
 pub type ULViewConfig = *mut c_void;
+pub type ULSession = *mut c_void;
 pub type ULString = *mut c_void;
 pub type ULBuffer = *mut c_void;
 pub type ULSurface = *mut c_void;
+pub type ULBitmapSurface = *mut c_void;
 pub type ULBitmap = *mut c_void;
-pub type ULFileSystem = ULFileSystemCallbacks;
+pub type ULMouseEvent = *mut c_void;
+pub type ULKeyEvent = *mut c_void;
+pub type ULScrollEvent = *mut c_void;
 
+/// `ULIntRect` from CAPI_Defines.h.
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ULIntRect {
     pub left: i32,
     pub top: i32,
@@ -29,94 +34,62 @@ pub struct ULIntRect {
     pub bottom: i32,
 }
 
-/// Callback signatures follow `<Ultralight/CAPI_FileSystem.h>`.
-/// None of them carry user data; dispatch must go through a global table.
+impl ULIntRect {
+    pub fn is_empty(&self) -> bool {
+        self.right <= self.left || self.bottom <= self.top
+    }
+}
+
+/// `ULBitmapFormatInfo` from CAPI_Bitmap.h.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct ULBitmapFormatInfo {
+    pub block_width: u32,
+    pub block_height: u32,
+    pub block_bytes: u32,
+}
+
+/// Callback signatures from CAPI_FileSystem.h. C++ `bool` is one byte, which
+/// matches Rust's `bool` ABI here. None of these carry user data, so the
+/// implementation dispatches through a process-global table.
 pub type ULFileExists = unsafe extern "C" fn(url: ULString) -> bool;
 pub type ULGetFileMimeType = unsafe extern "C" fn(url: ULString) -> ULString;
 pub type ULGetFileCharset = unsafe extern "C" fn(url: ULString) -> ULString;
 pub type ULOpenFile = unsafe extern "C" fn(url: ULString) -> ULBuffer;
 pub type ULBufferDestroy = unsafe extern "C" fn(user_data: *mut c_void, data: *mut c_void);
 
+/// `ULFileSystem` from CAPI_FileSystem.h; passed by value to
+/// `ulPlatformSetFileSystem()`, which copies the struct.
 #[repr(C)]
-pub struct ULFileSystemCallbacks {
+#[derive(Copy, Clone)]
+pub struct ULFileSystem {
     pub file_exists: ULFileExists,
     pub get_file_mime_type: ULGetFileMimeType,
     pub get_file_charset: ULGetFileCharset,
     pub open_file: ULOpenFile,
 }
 
-// Config: set only before ulCreateRenderer().
-unsafe extern "C" {
-    pub fn ulCreateConfig() -> ULConfig;
-    pub fn ulDestroyConfig(config: ULConfig);
-    pub fn ulConfigSetMemoryCacheSize(config: ULConfig, size: c_uint);
-    pub fn ulConfigSetMinLargeHeapSize(config: ULConfig, size: c_uint);
-    pub fn ulConfigSetOverrideRAMSize(config: ULConfig, size: c_uint);
-    pub fn ulConfigSetNumRendererThreads(config: ULConfig, count: c_uint);
-    pub fn ulConfigSetRecycleDelay(config: ULConfig, seconds: c_double);
-    pub fn ulConfigSetPageCacheSize(config: ULConfig, size: c_uint);
-    pub fn ulConfigSetMaxHeapSize(config: ULConfig, size: c_uint);
-    pub fn ulConfigSetIdleGCEnabled(config: ULConfig, enabled: bool);
-}
+// CAPI_Defines.h: ULMouseEventType
+pub const UL_MOUSE_EVENT_MOVED: u32 = 0;
+pub const UL_MOUSE_EVENT_DOWN: u32 = 1;
+pub const UL_MOUSE_EVENT_UP: u32 = 2;
 
-// Platform: FileSystem is Required when ulCreateRenderer() is used.
-unsafe extern "C" {
-    pub fn ulPlatformSetFileSystem(fs: ULFileSystem);
-    pub fn ulEnablePlatformFontLoader();
-    pub fn ulEnableDefaultLogger();
-}
+// CAPI_Defines.h: ULMouseButton
+pub const UL_MOUSE_BUTTON_NONE: u32 = 0;
+pub const UL_MOUSE_BUTTON_LEFT: u32 = 1;
+pub const UL_MOUSE_BUTTON_MIDDLE: u32 = 2;
+pub const UL_MOUSE_BUTTON_RIGHT: u32 = 3;
 
-// Renderer and View lifecycle.
-unsafe extern "C" {
-    pub fn ulCreateRenderer(config: ULConfig) -> ULRenderer;
-    pub fn ulDestroyRenderer(renderer: ULRenderer);
-    pub fn ulUpdate(renderer: ULRenderer);
-    pub fn ulRender(renderer: ULRenderer);
-    pub fn ulRefreshDisplay(renderer: ULRenderer, display_id: c_uint);
-    pub fn ulCreateView(renderer: ULRenderer, width: c_uint, height: c_uint, config: ULViewConfig) -> ULView;
-    pub fn ulDestroyView(view: ULView);
-    pub fn ulCreateViewConfig() -> ULViewConfig;
-    pub fn ulDestroyViewConfig(config: ULViewConfig);
-    pub fn ulViewConfigSetIsAccelerated(config: ULViewConfig, accelerated: bool);
-    pub fn ulViewConfigSetInitialDeviceScale(config: ULViewConfig, scale: c_double);
-    pub fn ulViewLoadHTML(view: ULView, html: ULString);
-    pub fn ulViewLoadURL(view: ULView, url: ULString);
-    pub fn ulViewResize(view: ULView, width: c_uint, height: c_uint);
-    pub fn ulViewResizeWithScale(view: ULView, width: c_uint, height: c_uint, scale: c_double);
-    pub fn ulViewSetDeviceScale(view: ULView, scale: c_double);
-    pub fn ulViewFireMouseEvent(view: ULView, event: *mut c_void);
-    pub fn ulViewFireKeyEvent(view: ULView, event: *mut c_void);
-    pub fn ulViewGetSurface(view: ULView) -> ULSurface;
-    pub fn ulViewSetMaxRenderFps(view: ULView, fps: c_uint);
-}
+// CAPI_Defines.h: ULScrollEventType
+pub const UL_SCROLL_BY_PIXEL: u32 = 0;
+pub const UL_SCROLL_BY_PAGE: u32 = 1;
 
-// CPU Surface: default BitmapSurface plus dirty-rectangle incremental paint.
-unsafe extern "C" {
-    pub fn ulBitmapSurfaceGetBitmap(surface: ULSurface) -> ULBitmap;
-    pub fn ulSurfaceGetDirtyBounds(surface: ULSurface) -> ULIntRect;
-    pub fn ulSurfaceClearDirtyBounds(surface: ULSurface);
-    pub fn ulBitmapGetWidth(bitmap: ULBitmap) -> c_uint;
-    pub fn ulBitmapGetHeight(bitmap: ULBitmap) -> c_uint;
-    pub fn ulBitmapGetPixels(bitmap: ULBitmap) -> *mut c_void;
-    pub fn ulBitmapGetRowBytes(bitmap: ULBitmap) -> c_uint;
-}
+// CAPI_Defines.h: ULKeyEventType
+pub const UL_KEY_EVENT_KEY_DOWN: u32 = 0;
+pub const UL_KEY_EVENT_KEY_UP: u32 = 1;
+pub const UL_KEY_EVENT_RAW_KEY_DOWN: u32 = 2;
+pub const UL_KEY_EVENT_CHAR: u32 = 3;
 
-// Strings and zero-copy buffers.
-unsafe extern "C" {
-    pub fn ulCreateStringUTF8(str_: *const c_char, len: usize) -> ULString;
-    pub fn ulDestroyString(str_: ULString);
-    pub fn ulCreateBuffer(
-        data: *mut c_void,
-        size: usize,
-        user_data: *mut c_void,
-        destruction_callback: Option<ULBufferDestroy>,
-    ) -> ULBuffer;
-    pub fn ulDestroyBuffer(buffer: ULBuffer);
-}
-
-// Memory diagnostics (2.0 only).
-unsafe extern "C" {
-    pub fn ulPurgeMemory();
-    pub fn ulGetMemoryUsage() -> usize;
-    pub fn ulRendererCollectNow(renderer: ULRenderer);
-}
+// CAPI_Defines.h: ULBitmapFormat (the default BitmapSurface uses index 1)
+pub const UL_BITMAP_FORMAT_A8_UNORM: u32 = 0;
+pub const UL_BITMAP_FORMAT_BGRA8_UNORM_SRGB: u32 = 1;

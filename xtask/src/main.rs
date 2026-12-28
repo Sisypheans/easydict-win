@@ -32,13 +32,23 @@ fn gen_tokens() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Verify the SDK layout and that every C API symbol the host resolves is
+/// actually exported by the unpacked DLLs. This catches ABI drift on an SDK
+/// bump before the app ever tries to create a Renderer.
 fn verify_sdk() -> anyhow::Result<()> {
-    let dir = workspace_root().join("sdk");
-    anyhow::ensure!(dir.is_dir(), "sdk directory not found: {}", dir.display());
-    for dll in ["Ultralight.dll", "WebCore.dll", "AppCore.dll"] {
-        let p = dir.join("bin").join(dll);
+    let root = workspace_root().join("sdk");
+    anyhow::ensure!(root.is_dir(), "sdk directory not found: {}", root.display());
+    let dir = root.join("bin");
+    for dll in ["Ultralight.dll", "UltralightCore.dll", "WebCore.dll", "AppCore.dll"] {
+        let p = dir.join(dll);
         anyhow::ensure!(p.is_file(), "missing {}", p.display());
         println!("{}: {} bytes", dll, std::fs::metadata(&p)?.len());
     }
+    for entry in ["include/Ultralight/CAPI.h", "include/AppCore/CAPI.h"] {
+        anyhow::ensure!(root.join(entry).is_file(), "missing header {}", entry);
+    }
+    let sdk = ultralight2_sys::Sdk::load(&dir)?;
+    println!("Ultralight version: {}", sdk.version());
+    println!("all C API exports resolved");
     Ok(())
 }
