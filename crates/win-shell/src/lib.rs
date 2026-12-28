@@ -5,6 +5,7 @@
 //! `EventSink` implemented by the `app` crate, on the UI thread only.
 
 mod clipboard;
+mod dict_list;
 mod dpi;
 mod i18n;
 mod hotkey;
@@ -21,6 +22,7 @@ use windows_sys::Win32::Graphics::Gdi::HDC;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+pub use dict_list::DictItemView;
 pub use i18n::{Lang, Strings, strings, system_lang};
 pub use theme::{ColorTokens, Theme};
 
@@ -75,6 +77,8 @@ pub enum ShellEvent {
     ThemeChanged,
     TraySettings,
     TrayExit,
+    /// A row was clicked in the dictionary-source popup.
+    DictToggle { index: usize },
 }
 
 /// UI-thread-only event receiver.
@@ -95,6 +99,7 @@ pub struct Shell {
     _guard: SingleInstance,
     windows: Windows,
     tray: tray::TrayIcon,
+    dict_list: dict_list::DictList,
     taskbar_created: u32,
     _hook: hotkey::KeyboardHook,
 }
@@ -107,7 +112,8 @@ impl Shell {
         let tray = tray::TrayIcon::new(windows.host)?;
         let hook = hotkey::KeyboardHook::install(windows.host)?;
         let taskbar_created = tray::taskbar_created_message();
-        Ok(Self { _guard: guard, windows, tray, taskbar_created, _hook: hook })
+        let dict_list = dict_list::DictList::new(windows.host, windows.popup)?;
+        Ok(Self { _guard: guard, windows, tray, dict_list, taskbar_created, _hook: hook })
     }
 
     pub fn popup(&self) -> *mut c_void {
@@ -123,7 +129,13 @@ impl Shell {
     }
 
     pub fn hide_popup(&mut self) {
+        self.dict_list.hide();
         self.windows.hide_popup();
+    }
+
+    /// Push the current dictionary list into the capsule popup.
+    pub fn set_dict_list(&mut self, items: Vec<DictItemView>) {
+        self.dict_list.set_items(items);
     }
 
     /// Runs the Win32 message loop until `TrayExit` or `WM_QUIT`.
@@ -155,7 +167,7 @@ impl Shell {
 
             if msg.message == window::WM_APP_SHELL_ACTION {
                 match msg.wParam {
-                    window::ACTION_HIDE => self.windows.hide_popup(),
+                    window::ACTION_HIDE => self.hide_popup(),
                     window::ACTION_CLICK => {
                         self.windows.enter_interactive();
                         let (width, _) = self.windows.state().popup_size;
@@ -165,6 +177,8 @@ impl Shell {
                         if let Some(action) = window::action_from_point(x, y, width, dpi) {
                             if matches!(action, TopbarAction::DictSource) {
                                 self.windows.state().drag_start = Some(x);
+                                let dpi = self.windows.state().dpi;
+                                self.dict_list.show(cursor_position(), dpi);
                             }
                             self.windows.state().emit(ShellEvent::Topbar(action));
                         }
@@ -172,6 +186,11 @@ impl Shell {
                     }
                     _ => {}
                 }
+                continue;
+            }
+
+            if msg.message == dict_list::WM_APP_DICT_TOGGLE {
+                self.windows.state().emit(ShellEvent::DictToggle { index: msg.wParam });
                 continue;
             }
 

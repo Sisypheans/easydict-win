@@ -88,6 +88,7 @@ impl EventSink for AppSink {
             }
             ShellEvent::TraySettings => tracing::debug!("open settings"),
             ShellEvent::TrayExit => tracing::debug!("exit"),
+            ShellEvent::DictToggle { index } => tracing::debug!(index, "toggle dictionary"),
         }
     }
 

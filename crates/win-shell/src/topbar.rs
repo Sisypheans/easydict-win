@@ -1,7 +1,8 @@
 //! Self-drawn top bar: flat card background, 1px separator, history
 //! back/forward buttons, dictionary-source capsule, compact search box and
-//! the right-hand action strip. No blur, no per-window custom shadow (DWM
-//! supplies the shadow together with the rounded corners).
+//! the right-hand action strip drawn with the system Segoe Fluent Icons font.
+//! No blur, no per-window custom shadow (DWM supplies the shadow together
+//! with the rounded corners).
 
 use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -9,6 +10,15 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use crate::Theme;
 use crate::dpi::scale_size;
 use crate::i18n::strings;
+use crate::window::wide;
+
+/// Official Segoe Fluent Icons PUA codepoints (Microsoft Learn):
+/// Volume E767, FavoriteStar E734, Pin E718, Settings E713,
+/// MinimizeForeground ED6C, ChromeClose E8BB. Segoe MDL2 Assets keeps the
+/// same codepoints and is used as the fallback on Windows 10.
+const ACTION_GLYPHS: [u16; 6] = [0xE767, 0xE734, 0xE718, 0xE713, 0xED6C, 0xE8BB];
+const ICON_FONT: &str = "Segoe Fluent Icons";
+const FALLBACK_ICON_FONT: &str = "Segoe MDL2 Assets";
 
 pub(crate) fn paint(hdc: HDC, width: i32, dpi: u32, theme: Theme) {
     let tokens = theme.tokens();
@@ -44,23 +54,50 @@ pub(crate) fn paint(hdc: HDC, width: i32, dpi: u32, theme: Theme) {
             SelectObject(hdc, old_pen);
             DeleteObject(pen);
         }
-        let label = crate::window::wide(t.topbar_dict);
-        TextOutW(hdc, capsule.left + scale_size((10, 10), dpi).0, capsule.top + scale_size((6, 6), dpi).1, label.as_ptr(), label.len() as i32 - 1);
+        let label = wide(t.topbar_dict);
+        TextOutW(
+            hdc,
+            capsule.left + scale_size((10, 10), dpi).0,
+            capsule.top + scale_size((6, 6), dpi).1,
+            label.as_ptr(),
+            label.len() as i32 - 1,
+        );
 
-        // Right-hand action labels (icons replace these in a later pass).
-        for (i, label) in [
-            t.topbar_pronounce,
-            t.topbar_favorite,
-            t.topbar_pin,
-            t.settings,
-            "-",
-            "x",
-        ]
-        .iter()
-        .enumerate()
-        {
-            let text = crate::window::wide(label);
-            TextOutW(hdc, width - icon * 6 + icon * i as i32 + 4, height / 3, text.as_ptr(), text.len() as i32 - 1);
+        // Right-hand strip. Use the official icon font when available and
+        // degrade to localized short labels if neither font is present.
+        let font = icon_font(hdc, dpi);
+        if let Some(font) = font {
+            let old = SelectObject(hdc, font);
+            let glyph_size = scale_size((20, 20), dpi).0;
+            for (i, glyph) in ACTION_GLYPHS.iter().enumerate() {
+                let ch = [*glyph];
+                let x = width - icon * 6 + icon * i as i32 + (icon - glyph_size) / 2;
+                let y = (height - glyph_size) / 2;
+                TextOutW(hdc, x, y, ch.as_ptr(), 1);
+            }
+            SelectObject(hdc, old);
+            DeleteObject(font);
+        } else {
+            for (i, label) in [
+                t.topbar_pronounce,
+                t.topbar_favorite,
+                t.topbar_pin,
+                t.settings,
+                "-",
+                "x",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let text = wide(label);
+                TextOutW(
+                    hdc,
+                    width - icon * 6 + icon * i as i32 + 4,
+                    height / 3,
+                    text.as_ptr(),
+                    text.len() as i32 - 1,
+                );
+            }
         }
 
         // 1px separator instead of a drop shadow.
@@ -75,10 +112,44 @@ pub(crate) fn paint(hdc: HDC, width: i32, dpi: u32, theme: Theme) {
     }
 }
 
+/// Create the icon font and verify GDI actually resolved that face name.
+/// Returns None when the font is unavailable so the caller can degrade.
+unsafe fn icon_font(hdc: HDC, dpi: u32) -> Option<HFONT> {
+    for face in [ICON_FONT, FALLBACK_ICON_FONT] {
+        let font = unsafe { create_icon_font(face, dpi) };
+        if font.is_null() {
+            continue;
+        }
+        unsafe {
+            let old = SelectObject(hdc, font);
+            let mut actual = [0u16; 32];
+            GetTextFaceW(hdc, actual.len() as i32, actual.as_mut_ptr());
+            SelectObject(hdc, old);
+            let end = actual.iter().position(|&c| c == 0).unwrap_or(actual.len());
+            let resolved = String::from_utf16_lossy(&actual[..end]);
+            if resolved.eq_ignore_ascii_case(face) {
+                return Some(font);
+            }
+            DeleteObject(font);
+        }
+    }
+    None
+}
+
+unsafe fn create_icon_font(face: &str, dpi: u32) -> HFONT {
+    let mut lf: LOGFONTW = unsafe { std::mem::zeroed() };
+    lf.lfHeight = -scale_size((20, 20), dpi).0;
+    let name = wide(face);
+    for (dst, src) in lf.lfFaceName.iter_mut().zip(name.iter()) {
+        *dst = *src;
+    }
+    unsafe { CreateFontIndirectW(&lf) }
+}
+
 unsafe fn draw_text(hdc: HDC, text: &str, x: i32, height: i32) {
-    let wide = crate::window::wide(text);
+    let w = wide(text);
     unsafe {
-        TextOutW(hdc, x + 12, height / 3, wide.as_ptr(), wide.len() as i32 - 1);
+        TextOutW(hdc, x + 12, height / 3, w.as_ptr(), w.len() as i32 - 1);
     }
 }
 
