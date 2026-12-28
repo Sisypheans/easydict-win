@@ -7,5 +7,6 @@ license.workspace = true
 
 [dependencies]
 mdictlib.workspace = true
+storage.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
