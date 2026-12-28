@@ -28,6 +28,7 @@ struct ListState {
     items: Vec<DictItemView>,
     dpi: u32,
     host: SharedHwnd,
+    hwnd: SharedHwnd,
 }
 
 static STATE: OnceLock<Mutex<ListState>> = OnceLock::new();
@@ -40,7 +41,9 @@ pub(crate) struct DictList {
 
 impl DictList {
     pub(crate) fn new(host: HWND, popup: HWND) -> Result<Self> {
-        let _ = STATE.set(Mutex::new(ListState { items: Vec::new(), dpi: 96, host: SharedHwnd(host) }));
+        let _ = STATE.set(Mutex::new(ListState {
+            items: Vec::new(), dpi: 96, host: SharedHwnd(host), hwnd: SharedHwnd(ptr::null_mut()),
+        }));
         let instance = unsafe { GetModuleHandleW(ptr::null()) };
         let class_name = wide(LIST_CLASS);
         let class = WNDCLASSEXW {
@@ -80,14 +83,14 @@ impl DictList {
         if hwnd.is_null() {
             return Err(Error::Win32("CreateWindowExW(dict list) failed"));
         }
+        if let Some(state) = STATE.get() {
+            if let Ok(mut st) = state.lock() { st.hwnd = SharedHwnd(hwnd); }
+        }
         Ok(Self { hwnd })
     }
 
     pub(crate) fn set_items(&self, items: Vec<DictItemView>) {
-        if let Ok(mut st) = STATE.get().expect("list state initialized").lock() {
-            st.items = items;
-        }
-        self.refresh();
+        set_items_global(items);
     }
 
     pub(crate) fn show(&self, anchor: Point, dpi: u32) {
@@ -117,9 +120,6 @@ impl DictList {
         unsafe { ShowWindow(self.hwnd, SW_HIDE) };
     }
 
-    pub(crate) fn refresh(&self) {
-        unsafe { InvalidateRect(self.hwnd, ptr::null(), 0) };
-    }
 }
 
 impl Drop for DictList {
@@ -130,6 +130,20 @@ impl Drop for DictList {
 
 fn row_height(dpi: u32) -> i32 {
     scale_size((40, 40), dpi).0
+}
+
+/// Update the capsule list from the UI thread without borrowng `Shell`.
+pub(crate) fn set_items_global(items: Vec<DictItemView>) {
+    let hwnd = if let Some(state) = STATE.get() {
+        let mut guard = match state.lock() { Ok(g) => g, Err(_) => return };
+        guard.items = items;
+        guard.hwnd.0
+    } else {
+        return;
+    };
+    if !hwnd.is_null() {
+        unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+    }
 }
 
 fn with_state<R>(f: impl FnOnce(&mut ListState) -> R) -> Option<R> {

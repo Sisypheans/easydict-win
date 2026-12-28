@@ -9,6 +9,7 @@ mod dict_list;
 mod dpi;
 mod i18n;
 mod hotkey;
+mod settings;
 mod theme;
 mod topbar;
 mod tray;
@@ -23,7 +24,9 @@ use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub use dict_list::DictItemView;
+pub use hotkey::set_double_click_window_ms;
 pub use i18n::{Lang, Strings, strings, system_lang};
+pub use settings::{DictRow, DictionaryOp, SettingsResult, SettingsValues, set_dict_list_items, show_settings};
 pub use theme::{ColorTokens, Theme};
 
 use window::Windows;

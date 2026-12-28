@@ -5,6 +5,7 @@
 //! message to the host window, which then reads the clipboard on the UI thread.
 
 use std::ptr;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::*;
@@ -22,7 +23,12 @@ const WM_KEYDOWN_MSG: usize = 0x0100;
 const WM_KEYUP_MSG: usize = 0x0101;
 const WM_SYSKEYDOWN_MSG: usize = 0x0104;
 const WM_SYSKEYUP_MSG: usize = 0x0105;
-const DOUBLE_CLICK_WINDOW_MS: u32 = 500;
+static DOUBLE_CLICK_WINDOW_MS: AtomicU32 = AtomicU32::new(500);
+
+/// Apply the user setting for the double Ctrl+C window (milliseconds).
+pub fn set_double_click_window_ms(ms: u32) {
+    DOUBLE_CLICK_WINDOW_MS.store(ms.clamp(100, 2000), Ordering::Relaxed);
+}
 
 struct HookState {
     host: SharedHwnd,
@@ -101,7 +107,7 @@ fn on_key(wparam: WPARAM, kb: &KBDLLHOOKSTRUCT) {
         }
         Some(first) => {
             let elapsed = now.wrapping_sub(first);
-            if elapsed > DOUBLE_CLICK_WINDOW_MS {
+            if elapsed > DOUBLE_CLICK_WINDOW_MS.load(Ordering::Relaxed) {
                 // Timeout: treat this as a fresh first press.
                 st.first_at = Some(now);
                 return;
