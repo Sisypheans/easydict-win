@@ -113,6 +113,12 @@ fn popup_client_size() -> (u32, u32) {
     ((rect.right - rect.left).max(1) as u32, (rect.bottom - rect.top).max(1) as u32)
 }
 
+/// Physical height of the native top bar; shared by the View offset and the
+/// viewport-only invalidation rectangle.
+fn topbar_height(dpi: u32) -> i32 {
+    (46.0 * (dpi.max(48) as f64 / 96.0)).round() as i32
+}
+
 fn view_metrics(config: &storage::Config, dpi: u32, client: (u32, u32)) -> (u32, u32, f64, i32) {
     let zoom = (config.zoom_percent as f64 / 100.0).max(0.5);
     let dpi_scale = dpi.max(48) as f64 / 96.0;
@@ -122,7 +128,7 @@ fn view_metrics(config: &storage::Config, dpi: u32, client: (u32, u32)) -> (u32,
     // Passing physical client pixels makes the surface cover the whole
     // viewport below the native top bar at any DPI or zoom.
     let scale = (dpi_scale * zoom).max(0.5);
-    let top = (46.0 * dpi_scale).round() as i32;
+    let top = topbar_height(dpi);
     let width = client.0.max(1);
     let height = (client.1 as i32 - top).max(1) as u32;
     (width, height, scale, top)
@@ -590,20 +596,22 @@ impl EventSink for AppSink {
                     apply_view_metrics(host, &self.config, dpi);
                 }
             }
-            ShellEvent::Repaint { hdc } => {
-                if let Some(host) = self.host.as_mut() {
-                    // AppCore's WindowWin::Paint: rasterize Views that need a
-                    // frame, then blit the CPU surface. ulUpdate is cheap and
-                    // makes freshly queued content (load_html) visible here;
-                    // ulRefreshDisplay is driven once per tick so a frame is
-                    // rendered at most once, never per wheel message.
-                    host.update();
-                    host.render();
-                    if self.force_full_paint {
-                        self.force_full_paint = false;
-                        host.paint_full(hdc, popup_hwnd());
-                    } else {
-                        host.paint(hdc);
+            ShellEvent::Repaint { hdc, viewport } => {
+                if viewport {
+                    if let Some(host) = self.host.as_mut() {
+                        // AppCore's WindowWin::Paint: rasterize Views that need a
+                        // frame, then blit the CPU surface. ulUpdate is cheap and
+                        // makes freshly queued content (load_html) visible here;
+                        // ulRefreshDisplay is driven once per tick so a frame is
+                        // rendered at most once, never per wheel message.
+                        host.update();
+                        host.render();
+                        if self.force_full_paint {
+                            self.force_full_paint = false;
+                            host.paint_full(hdc, popup_hwnd());
+                        } else {
+                            host.paint(hdc);
+                        }
                     }
                 }
             }
@@ -624,7 +632,20 @@ impl EventSink for AppSink {
                         // WM_PAINT then rasterizes the dirty region once.
                         host.refresh_display();
                         if (host.needs_paint() || host.has_dirty()) && !popup_hwnd().is_null() {
-                            unsafe { InvalidateRect(popup_hwnd(), std::ptr::null(), 0) };
+                            // Invalidate only the content viewport: the top
+                            // bar has its own paint path and must not be
+                            // redrawn on every scroll frame.
+                            let (w, h) = popup_client_size();
+                            let top = topbar_height(self.dpi).min(h as i32);
+                            let rect = RECT {
+                                left: 0,
+                                top,
+                                right: w as i32,
+                                bottom: h as i32,
+                            };
+                            if rect.bottom > rect.top {
+                                unsafe { InvalidateRect(popup_hwnd(), &rect, 0) };
+                            }
                         }
                     }
                 }

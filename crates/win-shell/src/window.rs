@@ -12,8 +12,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, CreateSolidBrush, DeleteObject, EndPaint, FillRect, HDC,
-    InvalidateRect, PAINTSTRUCT, ScreenToClient,
+    BeginPaint, ClientToScreen, EndPaint, HDC, InvalidateRect, PAINTSTRUCT, ScreenToClient,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -127,7 +126,9 @@ impl Windows {
                 // DefWindowProc drive the move/size modal loop from
                 // WM_NCLBUTTONDOWN. Without it a WS_POPUP has no non-client
                 // area and HTCAPTION / HT*SIZE hit tests are ignored.
-                WS_POPUP | WS_THICKFRAME | WS_VISIBLE,
+                // WS_CLIPCHILDREN keeps top-bar painting from overwriting the
+                // native search Edit child (no white flash on repaint).
+                WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN | WS_VISIBLE,
                 0,
                 0,
                 w,
@@ -620,15 +621,9 @@ unsafe fn popup_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             0
         }
         WM_ERASEBKGND => {
-            // Erase the whole client area before painting: with
-            // hbrBackground=null and InvalidateRect(..., 0), resizing left
-            // old scrollbars/text on screen (ghosting).
-            let mut rect: RECT = unsafe { std::mem::zeroed() };
-            unsafe { GetClientRect(hwnd, &mut rect) };
-            let brush = unsafe { CreateSolidBrush(0x00FF_FFFF) };
-            if !brush.is_null() {
-                unsafe { FillRect(wparam as HDC, &rect, brush); DeleteObject(brush) };
-            }
+            // Every pixel is painted by WM_PAINT (viewport blit + top bar).
+            // Never fill white here: erasing the whole client before a
+            // viewport-only repaint is what made the top bar flash.
             1
         }
         WM_SIZE => {
@@ -657,14 +652,27 @@ unsafe fn popup_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             let mut rect: RECT = unsafe { std::mem::zeroed() };
             unsafe { GetClientRect(hwnd, &mut rect) };
             let dpi = st.dpi;
-            // Paint the page first (a full repaint clears the client), then
-            // the native top bar on top so it never gets wiped.
-            st.emit(ShellEvent::Repaint { hdc });
-            crate::topbar::paint(hdc, rect.right - rect.left, dpi, st.theme, st.pinned);
+            let bar = crate::dpi::scale_size((920, 46), dpi).1;
+            // Paint the page first (a full repaint clears only the viewport),
+            // then the native top bar only when the update region covers it.
+            // Scrolling invalidates just the viewport, so the top bar is not
+            // erased/redrawn at 60 fps.
+            let viewport = ps.rcPaint.bottom > bar;
+            st.emit(ShellEvent::Repaint { hdc, viewport });
+            if ps.rcPaint.top < bar {
+                crate::topbar::paint(hdc, rect.right - rect.left, dpi, st.theme, st.pinned);
+            }
             unsafe { EndPaint(hwnd, &ps) };
             0
         }
         WM_SETTINGCHANGE => {
+            // The top bar is no longer repainted with the viewport, so a
+            // theme change must invalidate its strip explicitly.
+            let mut cr: RECT = unsafe { std::mem::zeroed() };
+            unsafe { GetClientRect(hwnd, &mut cr) };
+            let bar = crate::dpi::scale_size((920, 46), st.dpi).1;
+            let rect = RECT { left: 0, top: 0, right: cr.right, bottom: bar };
+            unsafe { InvalidateRect(hwnd, &rect, 0) };
             st.emit(ShellEvent::ThemeChanged);
             0
         }

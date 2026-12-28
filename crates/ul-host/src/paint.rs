@@ -79,9 +79,10 @@ fn paint_inner(host: &mut UlHost, hdc: HDC, full: bool) {
 
     let offset = host.config().viewport_top;
     if full {
-        // Clear the entire client area so no stale frame survives outside
-        // the bitmap (including the top bar before it is repainted).
-        let bg = RECT { left: 0, top: 0, right: width, bottom: offset + height };
+        // Clear only the page viewport below the native top bar. The top bar
+        // is painted separately by the shell and must never be wiped by a
+        // page repaint (that flashed the bar while scrolling/resizing).
+        let bg = RECT { left: 0, top: offset, right: width, bottom: offset + height };
         let brush = unsafe { CreateSolidBrush(0x00FF_FFFF) };
         if !brush.is_null() {
             unsafe { FillRect(hdc, &bg, brush); DeleteObject(brush) };

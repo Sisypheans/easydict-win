@@ -82,7 +82,12 @@ pub enum ShellEvent {
     /// WM_EXITSIZEMOVE: a user-driven resize/move finished, safe to persist.
     SizeCommitted,
     DpiChanged { dpi: u32 },
-    Repaint { hdc: HDC },
+    Repaint {
+        hdc: HDC,
+        /// False when the invalidated region covers only the top bar, so the
+        /// app must not consume the View's dirty pixels while they are clipped.
+        viewport: bool,
+    },
     /// High-frequency UI tick from a waitable timer (~120 Hz, matching
     /// AppCore's display timer): drives ulUpdate, ulRefreshDisplay and the
     /// repaint decision instead of a low-priority WM_TIMER.
@@ -276,7 +281,9 @@ impl Shell {
                                     let st = self.windows.state();
                                     st.pinned = !st.pinned;
                                     if st.pinned { st.hide_deadline = None; }
-                                    unsafe { InvalidateRect(self.windows.popup, ptr::null(), 0) };
+                                    let bar = crate::dpi::scale_size((920, 46), dpi).1;
+                                    let rect = RECT { left: 0, top: 0, right: width, bottom: bar };
+                                    unsafe { InvalidateRect(self.windows.popup, &rect, 0) };
                                 }
                                 self.windows.state().emit(ShellEvent::Topbar(action));
                             }
