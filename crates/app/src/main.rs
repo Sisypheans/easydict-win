@@ -19,9 +19,7 @@ use entry_render::{Providers, RenderOptions, Section, escape_html, render};
 use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, SW_SHOWNORMAL, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
-};
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, SW_SHOWNORMAL};
 use win_shell::{
     DictRow, DictionaryOp, EventSink, SettingsValues, Shell, ShellEvent,
     Theme, TopbarAction, set_search_text, show_settings,
@@ -572,11 +570,9 @@ impl EventSink for AppSink {
                 if let Some(host) = self.host.as_mut() {
                     // Ultralight reflows the existing page on view resize;
                     // reloading HTML on every WM_SIZE step is expensive and
-                    // disturbs the WebCore surface while resizing.
+                    // disturbs the WebCore surface while resizing. WM_PAINT
+                    // renders the resized view right before blitting.
                     apply_view_metrics(host, &self.config, self.dpi);
-                    // Force the CPU surface to be reallocated at the new size
-                    // before the next WM_PAINT blits it.
-                    host.update();
                 }
             }
             ShellEvent::SizeCommitted => {
@@ -596,9 +592,13 @@ impl EventSink for AppSink {
             }
             ShellEvent::Repaint { hdc } => {
                 if let Some(host) = self.host.as_mut() {
-                    // Like AppCore's WindowWin::Paint, render on paint so an
-                    // input-driven frame is never delayed until the next tick.
+                    // AppCore's WindowWin::Paint: rasterize Views that need a
+                    // frame, then blit the CPU surface. ulUpdate is cheap and
+                    // makes freshly queued content (load_html) visible here;
+                    // ulRefreshDisplay is driven once per tick so a frame is
+                    // rendered at most once, never per wheel message.
                     host.update();
+                    host.render();
                     if self.force_full_paint {
                         self.force_full_paint = false;
                         host.paint_full(hdc, popup_hwnd());
@@ -618,7 +618,12 @@ impl EventSink for AppSink {
                 if self.popup_visible {
                     if let Some(host) = self.host.as_mut() {
                         host.update();
-                        if host.has_dirty() && !popup_hwnd().is_null() {
+                        // CAPI_Renderer.h: animations and smooth scrolling
+                        // only advance on ulRefreshDisplay. Keep calling it
+                        // even when needs_paint is false; ulRender in
+                        // WM_PAINT then rasterizes the dirty region once.
+                        host.refresh_display();
+                        if (host.needs_paint() || host.has_dirty()) && !popup_hwnd().is_null() {
                             unsafe { InvalidateRect(popup_hwnd(), std::ptr::null(), 0) };
                         }
                     }
@@ -631,14 +636,11 @@ impl EventSink for AppSink {
             ShellEvent::TraySettings => self.open_settings(),
             ShellEvent::TrayExit => tracing::info!("exiting"),
             ShellEvent::Mouse { msg, wparam, lparam } => {
+                // Input only queues events; a wheel burst must not render
+                // synchronously per message. The 8 ms tick advances smooth
+                // scrolling and invalidates once per displayed frame.
                 if let Some(host) = self.host.as_mut() {
                     host.on_win32_message(msg, wparam, lparam);
-                    if msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL {
-                        host.update();
-                        if host.has_dirty() && !popup_hwnd().is_null() {
-                            unsafe { InvalidateRect(popup_hwnd(), std::ptr::null(), 0) };
-                        }
-                    }
                 }
             }
         }

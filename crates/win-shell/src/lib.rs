@@ -83,8 +83,9 @@ pub enum ShellEvent {
     SizeCommitted,
     DpiChanged { dpi: u32 },
     Repaint { hdc: HDC },
-    /// High-frequency UI tick from a waitable timer (~60 Hz), following
-    /// AppCore's `AppWin::Run()` instead of a low-priority 30 ms WM_TIMER.
+    /// High-frequency UI tick from a waitable timer (~120 Hz, matching
+    /// AppCore's display timer): drives ulUpdate, ulRefreshDisplay and the
+    /// repaint decision instead of a low-priority WM_TIMER.
     Tick,
     ThemeChanged,
     TraySettings,
@@ -198,11 +199,12 @@ impl Shell {
 
     /// Runs the Win32 message loop until `TrayExit` or `WM_QUIT`.
     ///
-    /// A waitable timer drives the ~60 Hz render tick (AppCore's `AppWin::Run`
-    /// pattern). `WM_TIMER` is synthesized only when the queue is empty, so
-    /// continuous `WM_MOUSEWHEEL` messages starved it during scrolling.
+    /// A waitable timer drives update + display refresh at AppCore's 2x
+    /// refresh cadence (~120 Hz). `ulRefreshDisplay` must be called each
+    /// frame or animations and smooth scrolling never advance; the View's
+    /// own frame-rate cap limits actual rasterization to `max_fps`.
     pub fn run(&mut self) -> Result<()> {
-        const FRAME_PERIOD_MS: i32 = 16;
+        const FRAME_PERIOD_MS: i32 = 8;
         let timer = unsafe { CreateWaitableTimerW(ptr::null(), 0, ptr::null()) };
         if timer.is_null() {
             return Err(Error::Win32("CreateWaitableTimerW failed"));

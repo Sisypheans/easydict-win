@@ -29,7 +29,6 @@ const WM_MBUTTONDOWN: u32 = 0x0207;
 const WM_MBUTTONUP: u32 = 0x0208;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_MOUSEHWHEEL: u32 = 0x020E;
-const WHEEL_DELTA: i32 = 120;
 
 /// Filled before the host is created; the app owns the receiver.
 static URL_TX: OnceLock<Mutex<Sender<String>>> = OnceLock::new();
@@ -139,8 +138,11 @@ pub(crate) fn dispatch(host: &mut UlHost, msg: u32, wparam: usize, lparam: isize
             // WM_*WHEEL lParam is screen-relative; -1 makes the library use
             // the last known cursor position instead. Positive Ultralight
             // deltas scroll up/left; Win32 horizontal wheel is opposite.
+            // AppCore's WindowWin.cpp uses round(delta * 0.8) with
+            // ScrollByPixel; the scroll itself is animated by
+            // ulRefreshDisplay + ulRender in the frame loop, not here.
             let notch = hiword(wparam as isize);
-            let px = notch * 100 / WHEEL_DELTA;
+            let px = (notch as f64 * 0.8).round() as i32;
             let (dx, dy) = if msg == WM_MOUSEWHEEL { (0, px) } else { (-px, 0) };
             let evt = unsafe {
                 (sdk.ul_create_scroll_event)(UL_SCROLL_BY_PIXEL, dx, dy, -1, -1)

@@ -94,6 +94,7 @@ pub struct Sdk {
     pub ul_view_config_set_enable_images: unsafe extern "C" fn(ULViewConfig, bool),
     pub ul_view_config_set_enable_javascript: unsafe extern "C" fn(ULViewConfig, bool),
     pub ul_view_config_set_max_render_fps: unsafe extern "C" fn(ULViewConfig, c_uint),
+    pub ul_view_config_set_display_id: unsafe extern "C" fn(ULViewConfig, c_uint),
     pub ul_create_view:
         unsafe extern "C" fn(ULRenderer, c_uint, c_uint, ULViewConfig, ULSession) -> ULView,
     pub ul_destroy_view: unsafe extern "C" fn(ULView),
@@ -116,6 +117,8 @@ pub struct Sdk {
     pub ul_view_reload: unsafe extern "C" fn(ULView),
     pub ul_view_set_max_render_fps: unsafe extern "C" fn(ULView, c_uint),
     pub ul_view_set_visible: unsafe extern "C" fn(ULView, bool),
+    pub ul_view_get_needs_paint: unsafe extern "C" fn(ULView) -> bool,
+    pub ul_view_set_needs_paint: unsafe extern "C" fn(ULView, bool),
     pub ul_view_set_change_url_callback: unsafe extern "C" fn(
         ULView,
         ULChangeURLCallback,
@@ -231,6 +234,7 @@ impl Sdk {
                 ul_view_config_set_enable_images: sym!(ultralight, "ulViewConfigSetEnableImages", unsafe extern "C" fn(ULViewConfig, bool)),
                 ul_view_config_set_enable_javascript: sym!(ultralight, "ulViewConfigSetEnableJavaScript", unsafe extern "C" fn(ULViewConfig, bool)),
                 ul_view_config_set_max_render_fps: sym!(ultralight, "ulViewConfigSetMaxRenderFps", unsafe extern "C" fn(ULViewConfig, c_uint)),
+                ul_view_config_set_display_id: sym!(ultralight, "ulViewConfigSetDisplayId", unsafe extern "C" fn(ULViewConfig, c_uint)),
                 ul_create_view: sym!(ultralight, "ulCreateView", unsafe extern "C" fn(ULRenderer, c_uint, c_uint, ULViewConfig, ULSession) -> ULView),
                 ul_destroy_view: sym!(ultralight, "ulDestroyView", unsafe extern "C" fn(ULView)),
                 ul_view_load_html: sym!(ultralight, "ulViewLoadHTML", unsafe extern "C" fn(ULView, ULString)),
@@ -252,6 +256,8 @@ impl Sdk {
                 ul_view_reload: sym!(ultralight, "ulViewReload", unsafe extern "C" fn(ULView)),
                 ul_view_set_max_render_fps: sym!(ultralight, "ulViewSetMaxRenderFps", unsafe extern "C" fn(ULView, c_uint)),
                 ul_view_set_visible: sym!(ultralight, "ulViewSetVisible", unsafe extern "C" fn(ULView, bool)),
+                ul_view_get_needs_paint: sym!(ultralight, "ulViewGetNeedsPaint", unsafe extern "C" fn(ULView) -> bool),
+                ul_view_set_needs_paint: sym!(ultralight, "ulViewSetNeedsPaint", unsafe extern "C" fn(ULView, bool)),
                 ul_view_set_change_url_callback: sym!(ultralight, "ulViewSetChangeURLCallback", unsafe extern "C" fn(ULView, ULChangeURLCallback, *mut c_void, Option<ULUserDataDestroyCallback>)),
                 ul_view_set_begin_loading_callback: sym!(ultralight, "ulViewSetBeginLoadingCallback", unsafe extern "C" fn(ULView, ULBeginLoadingCallback, *mut c_void, Option<ULUserDataDestroyCallback>)),
 

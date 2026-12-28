@@ -124,6 +124,9 @@ impl UlHost {
             (sdk.ul_view_config_set_enable_javascript)(vc, true);
             (sdk.ul_view_config_set_enable_images)(vc, true);
             (sdk.ul_view_config_set_max_render_fps)(vc, config.max_fps);
+            // AppCore sets display_id = 0. Smooth scrolling and animations
+            // only advance for Views whose display receives ulRefreshDisplay.
+            (sdk.ul_view_config_set_display_id)(vc, 0);
         }
         let view = unsafe {
             (sdk.ul_create_view)(renderer, config.width, config.height, vc, ptr::null_mut())
@@ -141,12 +144,27 @@ impl UlHost {
     pub fn view(&self) -> ULView { self.view }
     pub fn renderer(&self) -> ULRenderer { self.renderer }
 
-    /// Drive the renderer's update + render passes on the UI thread.
+    /// Dispatch timers, JS callbacks and network events. Does not paint
+    /// (CAPI_Renderer.h `ulUpdate`).
     pub fn update(&mut self) {
-        unsafe {
-            (self.sdk.ul_update)(self.renderer);
-            (self.sdk.ul_render)(self.renderer);
-        }
+        unsafe { (self.sdk.ul_update)(self.renderer) };
+    }
+
+    /// Notify the renderer that the display refreshed. Animations and smooth
+    /// scrolling only advance on this call (CAPI_Renderer.h
+    /// `ulRefreshDisplay`), so the timer tick must keep calling it.
+    pub fn refresh_display(&mut self) {
+        unsafe { (self.sdk.ul_refresh_display)(self.renderer, 0) };
+    }
+
+    /// Rasterize Views that need a new frame into their CPU surfaces.
+    pub fn render(&mut self) {
+        unsafe { (self.sdk.ul_render)(self.renderer) };
+    }
+
+    /// Whether the View should be painted during the next `render()`.
+    pub fn needs_paint(&self) -> bool {
+        unsafe { (self.sdk.ul_view_get_needs_paint)(self.view) }
     }
 
     /// Whether the CPU surface has pixels waiting to be presented.
@@ -163,6 +181,9 @@ impl UlHost {
         unsafe {
             (self.sdk.ul_view_load_html)(self.view, s);
             (self.sdk.ul_destroy_string)(s);
+            // The library usually flags this on its own, but make the first
+            // frame after a lookup explicit so the frame tick cannot miss it.
+            (self.sdk.ul_view_set_needs_paint)(self.view, true);
         }
     }
 
