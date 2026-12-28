@@ -19,7 +19,7 @@ use std::ffi::c_void;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Gdi::HDC;
+use windows_sys::Win32::Graphics::Gdi::{HDC, InvalidateRect};
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -121,6 +121,7 @@ impl Shell {
         let hook = hotkey::KeyboardHook::install(windows.host)?;
         let taskbar_created = tray::taskbar_created_message();
         let dict_list = dict_list::DictList::new(windows.host, windows.popup)?;
+        windows.state().list_hwnd = dict_list.hwnd();
         Ok(Self { _guard: guard, windows, tray, dict_list, taskbar_created, _hook: hook })
     }
 
@@ -144,6 +145,24 @@ impl Shell {
     /// Push the current dictionary list into the capsule popup.
     pub fn set_dict_list(&mut self, items: Vec<DictItemView>) {
         self.dict_list.set_items(items);
+    }
+
+    /// Equivalent of GoldenDict-ng's application-wide event filter: after
+    /// the pointer has entered the popup once, poll on the 30 ms timer and
+    /// hide when it is outside the popup and the dictionary-source list.
+    /// This covers the case where the list closes while the pointer is away.
+    fn check_auto_hide(&mut self) {
+        let st = self.windows.state();
+        if !st.popup_visible || st.pinned || !st.pointer_entered { return; }
+        let list_visible = !st.list_hwnd.is_null() && unsafe { IsWindowVisible(st.list_hwnd) } != 0;
+        if list_visible { return; }
+        let mut p: POINT = unsafe { std::mem::zeroed() };
+        unsafe { GetCursorPos(&mut p) };
+        let mut rect: RECT = unsafe { std::mem::zeroed() };
+        if unsafe { GetWindowRect(self.windows.popup, &mut rect) } == 0 { return; }
+        if p.x < rect.left || p.x >= rect.right || p.y < rect.top || p.y >= rect.bottom {
+            self.hide_popup();
+        }
     }
 
     /// Runs the Win32 message loop until `TrayExit` or `WM_QUIT`.
@@ -185,8 +204,16 @@ impl Shell {
                         if let Some(action) = window::action_from_point(x, y, width, dpi) {
                             if matches!(action, TopbarAction::DictSource) {
                                 self.windows.state().drag_start = Some(x);
+                                // The source list is a separate top-level
+                                // window: WM_MOUSELEAVE checks its visibility
+                                // before hiding the popup.
                                 let dpi = self.windows.state().dpi;
                                 self.dict_list.show(cursor_position(), dpi);
+                            }
+                            if matches!(action, TopbarAction::Pin) {
+                                let st = self.windows.state();
+                                st.pinned = !st.pinned;
+                                unsafe { InvalidateRect(self.windows.popup, ptr::null(), 0) };
                             }
                             self.windows.state().emit(ShellEvent::Topbar(action));
                         }
@@ -198,6 +225,7 @@ impl Shell {
             }
 
             if msg.message == dict_list::WM_APP_DICT_TOGGLE {
+                self.dict_list.hide();
                 self.windows.state().emit(ShellEvent::DictToggle { index: msg.wParam });
                 continue;
             }
@@ -237,6 +265,7 @@ impl Shell {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            if msg.message == WM_TIMER { self.check_auto_hide(); }
         }
         Ok(())
     }

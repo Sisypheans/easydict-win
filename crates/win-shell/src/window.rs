@@ -12,6 +12,10 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT, ScreenToClient};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::{Error, EventSink, Point, Result, ShellEvent, Theme, TopbarAction};
@@ -30,6 +34,14 @@ pub(crate) struct ShellState {
     pub(crate) popup: HWND,
     pub(crate) popup_visible: bool,
     pub(crate) interactive: bool,
+    /// Pin toggled from the top bar; a pinned popup never auto-hides.
+    pub(crate) pinned: bool,
+    /// `TME_LEAVE` is a one-shot request, so track whether it is armed.
+    pub(crate) mouse_tracking: bool,
+    /// The separate dictionary-source list window; leaving onto it is not a hide.
+    pub(crate) list_hwnd: HWND,
+    /// True once the pointer has entered the popup after it was shown.
+    pub(crate) pointer_entered: bool,
     pub(crate) previous_foreground: HWND,
     pub(crate) popup_size: (i32, i32),
     pub(crate) dpi: u32,
@@ -134,6 +146,10 @@ impl Windows {
             popup,
             popup_visible: false,
             interactive: false,
+            pinned: false,
+            mouse_tracking: false,
+            list_hwnd: ptr::null_mut(),
+            pointer_entered: false,
             previous_foreground: ptr::null_mut(),
             popup_size: (w, h),
             dpi,
@@ -174,6 +190,10 @@ impl Windows {
             ShowWindow(self.popup, SW_SHOWNOACTIVATE);
         }
         state.popup_visible = true;
+        // Arming TME_LEAVE happens on the first WM_MOUSEMOVE: a popup that
+        // appears while the pointer is elsewhere must not vanish instantly.
+        state.mouse_tracking = false;
+        state.pointer_entered = false;
         state.emit(ShellEvent::Shown { anchor });
     }
 
@@ -194,6 +214,8 @@ impl Windows {
             }
         }
         state.popup_visible = false;
+        state.mouse_tracking = false;
+        state.pointer_entered = false;
         state.emit(ShellEvent::Hidden);
     }
 
@@ -392,6 +414,7 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             0
         }
         WM_MOUSEMOVE => {
+            track_mouse_leave(hwnd, st);
             if (wparam & MK_LBUTTON) != 0 {
                 if let Some(start) = st.drag_start {
                     let x = crate::loword_lparam(lparam);
@@ -413,6 +436,19 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         }
         WM_RBUTTONUP => {
             st.emit(ShellEvent::Mouse { msg, wparam, lparam });
+            0
+        }
+        WM_MOUSELEAVE => {
+            // TME_LEAVE is one-shot: re-arm on the next WM_MOUSEMOVE.
+            st.mouse_tracking = false;
+            // Unpinned popups mirror GoldenDict-ng's scan popup: leaving the
+            // window hides it immediately. Pin and the dictionary-source
+            // list are the only exceptions; WM_TIMER covers the case where
+            // the list disappears while the pointer is still outside.
+            let list_visible = !st.list_hwnd.is_null() && unsafe { IsWindowVisible(st.list_hwnd) } != 0;
+            if !st.pinned && !list_visible {
+                post_action(st.host, ACTION_HIDE, 0);
+            }
             0
         }
         WM_DPICHANGED => {
@@ -440,7 +476,7 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
             let width = st.popup_size.0;
             let dpi = st.dpi;
-            crate::topbar::paint(hdc, width, dpi, st.theme);
+            crate::topbar::paint(hdc, width, dpi, st.theme, st.pinned);
             st.emit(ShellEvent::Repaint { hdc });
             unsafe { EndPaint(hwnd, &ps) };
             0
@@ -464,6 +500,21 @@ const MK_LBUTTON: usize = 0x0001;
 pub(crate) const WM_APP_SHELL_ACTION: u32 = 0x8000 + 5;
 pub(crate) const ACTION_HIDE: usize = 1;
 pub(crate) const ACTION_CLICK: usize = 2;
+
+/// Ask Windows for a one-shot `WM_MOUSELEAVE`. Called only from
+/// `WM_MOUSEMOVE`, so a popup that appears away from the pointer stays visible
+/// until the pointer has actually entered it once.
+fn track_mouse_leave(hwnd: HWND, st: &mut ShellState) {
+    st.pointer_entered = true;
+    if st.mouse_tracking { return; }
+    let mut tme: TRACKMOUSEEVENT = unsafe { std::mem::zeroed() };
+    tme.cbSize = std::mem::size_of::<TRACKMOUSEEVENT>() as u32;
+    tme.dwFlags = TME_LEAVE;
+    tme.hwndTrack = hwnd;
+    if unsafe { TrackMouseEvent(&mut tme) } != 0 {
+        st.mouse_tracking = true;
+    }
+}
 
 fn post_action(host: HWND, action: usize, data: isize) {
     unsafe { PostMessageW(host, WM_APP_SHELL_ACTION, action, data) };

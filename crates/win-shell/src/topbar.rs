@@ -20,7 +20,10 @@ const ACTION_GLYPHS: [u16; 6] = [0xE767, 0xE734, 0xE718, 0xE713, 0xED6C, 0xE8BB]
 const ICON_FONT: &str = "Segoe Fluent Icons";
 const FALLBACK_ICON_FONT: &str = "Segoe MDL2 Assets";
 
-pub(crate) fn paint(hdc: HDC, width: i32, dpi: u32, theme: Theme) {
+/// COLORREF (0x00BBGGRR) of #E11B22, the active pin colour.
+const PIN_ACTIVE: u32 = 0x0022_1BE1;
+
+pub(crate) fn paint(hdc: HDC, width: i32, dpi: u32, theme: Theme, pinned: bool) {
     let tokens = theme.tokens();
     let t = strings();
     let icon = scale_size((40, 40), dpi).0;
@@ -73,7 +76,9 @@ pub(crate) fn paint(hdc: HDC, width: i32, dpi: u32, theme: Theme) {
                 let ch = [*glyph];
                 let x = width - icon * 6 + icon * i as i32 + (icon - glyph_size) / 2;
                 let y = (height - glyph_size) / 2;
+                if pinned && i == 2 { SetTextColor(hdc, PIN_ACTIVE); }
                 TextOutW(hdc, x, y, ch.as_ptr(), 1);
+                if pinned && i == 2 { SetTextColor(hdc, tokens.text); }
             }
             SelectObject(hdc, old);
             DeleteObject(font);
@@ -90,6 +95,7 @@ pub(crate) fn paint(hdc: HDC, width: i32, dpi: u32, theme: Theme) {
             .enumerate()
             {
                 let text = wide(label);
+                if pinned && i == 2 { SetTextColor(hdc, PIN_ACTIVE); }
                 TextOutW(
                     hdc,
                     width - icon * 6 + icon * i as i32 + 4,
@@ -97,6 +103,7 @@ pub(crate) fn paint(hdc: HDC, width: i32, dpi: u32, theme: Theme) {
                     text.as_ptr(),
                     text.len() as i32 - 1,
                 );
+                if pinned && i == 2 { SetTextColor(hdc, tokens.text); }
             }
         }
 

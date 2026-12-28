@@ -431,7 +431,9 @@ impl EventSink for AppSink {
                     if self.db.is_favorite(&word) { let _ = self.db.favorite_remove(&word); }
                     else { let _ = self.db.favorite_add(&word, None, None); }
                 }
-                TopbarAction::Pin | TopbarAction::Settings => self.open_settings(),
+                // Pin state is owned by the shell (it gates WM_MOUSELEAVE).
+                TopbarAction::Pin => tracing::debug!("pin toggled"),
+                TopbarAction::Settings => self.open_settings(),
                 TopbarAction::MinimizeToTray | TopbarAction::Close => unsafe { PostQuitMessage(0) },
             },
             ShellEvent::TopbarWheel { delta } | ShellEvent::TopbarDrag { dx: delta } => {

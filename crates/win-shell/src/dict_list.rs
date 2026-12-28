@@ -120,6 +120,8 @@ impl DictList {
         unsafe { ShowWindow(self.hwnd, SW_HIDE) };
     }
 
+    pub(crate) fn hwnd(&self) -> HWND { self.hwnd }
+
 }
 
 impl Drop for DictList {
