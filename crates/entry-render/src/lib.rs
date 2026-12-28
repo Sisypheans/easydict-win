@@ -1,16 +1,37 @@
 //! Port of `EntryRenderer.kt`: HTML/CSS/JS inlining and resource URL rewrite.
 //!
-//! TODO(next pass): modules `html`, `style`, `url`.
-//! Contracts carried over from the Android code:
-//! - `EntryRenderer.kt:53-97` assembles full HTML plus dictionary CSS/JS.
-//! - `:105-141` inlines scripts, de-duplicates styles, folds sections.
-//! - `:154-190` rewrites resource URLs with path candidates and fallback.
-//! - `:99-103` sanitises the selected text (whitespace/punctuation).
+//! - `html.rs` assembles full HTML plus dictionary CSS/JS, de-duplicates
+//!   styles, folds sections and strips empty anchors.
+//! - `url.rs` rewrites resource URLs with path candidates and fallback.
+//! - `sanitize_selection` matches the Android selection cleanup.
 //! No global `!important` font sizes or body background overrides: the
 //! container must not inject covering styles into dictionary HTML.
 
+mod html;
+mod style;
+pub mod url;
+
+pub use html::{Providers, RenderOptions, Section, escape_html, render};
+pub use style::{BASE_CSS, EMPTY_STATE_CSS, TOGGLE_SCRIPT};
+pub use url::{RES_PREFIX, encode_path, resolve_resource, rewrite_resources};
+
+/// Clean a clipboard selection: collapse whitespace, trim punctuation on both
+/// ends (same character set as `EntryRenderer.sanitizeSelection`).
 pub fn sanitize_selection(text: &str) -> String {
-    text.trim()
-        .trim_matches(|c: char| c.is_whitespace() || ".,;:!?\"'()[]{}<>".contains(c))
+    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed
+        .trim_matches(|c: char| {
+            c.is_whitespace() || "“”\"'‘’()（）[]【】<>《》.,;:!?，。；：！？、".contains(c)
+        })
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sanitize() {
+        assert_eq!(sanitize_selection("  «hello,\n world»  "), "«hello, world»");
+        assert_eq!(sanitize_selection("  「日本語」  "), "「日本語」");
+    }
 }
