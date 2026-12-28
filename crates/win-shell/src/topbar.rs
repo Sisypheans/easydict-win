@@ -1,5 +1,5 @@
 //! Self-drawn top bar: flat card background, 1px separator, history
-//! back/forward buttons, dictionary-source capsule, compact search box and
+//! back/forward buttons, rounded outline around the native search Edit and
 //! the right-hand action strip drawn with the system Segoe Fluent Icons font.
 //! No blur, no per-window custom shadow (DWM supplies the shadow together
 //! with the rounded corners).
@@ -42,29 +42,16 @@ pub(crate) fn paint(hdc: HDC, width: i32, dpi: u32, theme: Theme, pinned: bool) 
         draw_text(hdc, "<", 0, height);
         draw_text(hdc, ">", icon, height);
 
-        // Dictionary-source capsule: rounded outline plus localized label.
-        let capsule = RECT {
-            left: icon * 2 + 2,
-            top: scale_size((920, 7), dpi).1,
-            right: icon * 8 - 2,
-            bottom: scale_size((920, 39), dpi).1,
-        };
+        // Rounded outline around the IME-capable native search Edit child.
+        let (left, top, right, bottom) = search_box_rect(width, dpi);
         let pen = CreatePen(0, 1, tokens.text_secondary);
         if !pen.is_null() {
             let old_pen = SelectObject(hdc, pen);
             let r = scale_size((12, 12), dpi).0;
-            RoundRect(hdc, capsule.left, capsule.top, capsule.right, capsule.bottom, r, r);
+            RoundRect(hdc, left, top, right, bottom, r, r);
             SelectObject(hdc, old_pen);
             DeleteObject(pen);
         }
-        let label = wide(t.topbar_dict);
-        TextOutW(
-            hdc,
-            capsule.left + scale_size((10, 10), dpi).0,
-            capsule.top + scale_size((6, 6), dpi).1,
-            label.as_ptr(),
-            label.len() as i32 - 1,
-        );
 
         // Right-hand strip. Use the official icon font when available and
         // degrade to localized short labels if neither font is present.

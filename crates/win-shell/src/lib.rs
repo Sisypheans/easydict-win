@@ -5,11 +5,11 @@
 //! `EventSink` implemented by the `app` crate, on the UI thread only.
 
 mod clipboard;
-mod dict_list;
 mod dpi;
 mod i18n;
 mod hotkey;
 mod icon;
+mod search_box;
 mod settings;
 mod theme;
 mod topbar;
@@ -24,10 +24,10 @@ use windows_sys::Win32::Graphics::Gdi::{HDC, InvalidateRect};
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-pub use dict_list::DictItemView;
 pub use hotkey::set_double_click_window_ms;
 pub use i18n::{Lang, Strings, strings, system_lang};
-pub use settings::{DictRow, DictionaryOp, SettingsResult, SettingsValues, set_dict_list_items, show_settings};
+pub use search_box::set_search_text;
+pub use settings::{DictRow, DictionaryOp, SettingsResult, SettingsValues, show_settings};
 pub use theme::{ColorTokens, Theme};
 
 use window::Windows;
@@ -52,7 +52,6 @@ pub struct Point {
 pub enum TopbarAction {
     HistoryBack,
     HistoryForward,
-    DictSource,
     Pronounce,
     Favorite,
     Pin,
@@ -71,10 +70,8 @@ pub enum ShellEvent {
     Interactive,
     ToggleDrawer,
     Topbar(TopbarAction),
-    /// Horizontal wheel / vertical wheel over the dictionary capsule.
-    TopbarWheel { delta: i32 },
-    /// Drag across the dictionary capsule; dx is in physical pixels.
-    TopbarDrag { dx: i32 },
+    /// The user committed a word typed into the top-bar search box.
+    SearchSubmit { text: String },
     Mouse { msg: u32, wparam: usize, lparam: isize },
     /// Physical client size of the popup changed (WM_SIZE / WM_DPICHANGED).
     /// The app uses this to keep the CPU surface exactly the size of the
@@ -87,8 +84,6 @@ pub enum ShellEvent {
     ThemeChanged,
     TraySettings,
     TrayExit,
-    /// A row was clicked in the dictionary-source popup.
-    DictToggle { index: usize },
 }
 
 /// UI-thread-only event receiver.
@@ -109,7 +104,6 @@ pub struct Shell {
     _guard: SingleInstance,
     windows: Windows,
     tray: tray::TrayIcon,
-    dict_list: dict_list::DictList,
     taskbar_created: u32,
     _hook: hotkey::KeyboardHook,
 }
@@ -127,9 +121,7 @@ impl Shell {
         let tray = tray::TrayIcon::new(windows.host)?;
         let hook = hotkey::KeyboardHook::install(windows.host)?;
         let taskbar_created = tray::taskbar_created_message();
-        let dict_list = dict_list::DictList::new(windows.host, windows.popup)?;
-        windows.state().list_hwnd = dict_list.hwnd();
-        Ok(Self { _guard: guard, windows, tray, dict_list, taskbar_created, _hook: hook })
+        Ok(Self { _guard: guard, windows, tray, taskbar_created, _hook: hook })
     }
 
     pub fn popup(&self) -> *mut c_void {
@@ -155,13 +147,7 @@ impl Shell {
     }
 
     pub fn hide_popup(&mut self) {
-        self.dict_list.hide();
         self.windows.hide_popup();
-    }
-
-    /// Push the current dictionary list into the capsule popup.
-    pub fn set_dict_list(&mut self, items: Vec<DictItemView>) {
-        self.dict_list.set_items(items);
     }
 
     /// GoldenDict-ng's `mouseGrabPoll` / `reactOnMouseMove` (scanpopup.cc),
@@ -176,8 +162,6 @@ impl Shell {
         let popup = self.windows.popup;
         let st = self.windows.state();
         if !st.popup_visible || st.pinned { return; }
-        let list_visible = !st.list_hwnd.is_null() && unsafe { IsWindowVisible(st.list_hwnd) } != 0;
-        if list_visible { st.hide_deadline = None; return; }
         let Some(rect) = window::client_rect_on_screen(popup) else { return; };
         let cursor = cursor_position();
         if window::cursor_in_rect(cursor, &rect) {
@@ -216,6 +200,7 @@ impl Shell {
                 return Err(Error::Win32("GetMessageW failed"));
             }
             if ret == 0 {
+                tracing::info!("message loop ended");
                 break;
             }
 
@@ -244,13 +229,11 @@ impl Shell {
                         let y = hiword_lparam(msg.lParam);
                         let dpi = self.windows.state().dpi;
                         if let Some(action) = window::action_from_point(x, y, width, dpi) {
-                            if matches!(action, TopbarAction::DictSource) {
-                                self.windows.state().drag_start = Some(x);
-                                // The source list is a separate top-level
-                                // window: WM_MOUSELEAVE checks its visibility
-                                // before hiding the popup.
-                                let dpi = self.windows.state().dpi;
-                                self.dict_list.show(cursor_position(), dpi);
+                            // X / minimize hide the lookup popup only; the
+                            // tray icon stays alive. Exit is via the tray menu.
+                            if matches!(action, TopbarAction::MinimizeToTray | TopbarAction::Close) {
+                                self.hide_popup();
+                                continue;
                             }
                             if matches!(action, TopbarAction::Pin) {
                                 let st = self.windows.state();
@@ -267,9 +250,11 @@ impl Shell {
                 continue;
             }
 
-            if msg.message == dict_list::WM_APP_DICT_TOGGLE {
-                self.dict_list.hide();
-                self.windows.state().emit(ShellEvent::DictToggle { index: msg.wParam });
+            if msg.message == search_box::WM_APP_SEARCH_SUBMIT {
+                let text = search_box::take_submitted();
+                if !text.is_empty() {
+                    self.windows.state().emit(ShellEvent::SearchSubmit { text });
+                }
                 continue;
             }
 
@@ -359,6 +344,19 @@ impl Drop for SingleInstance {
     fn drop(&mut self) {
         unsafe { CloseHandle(self.handle) };
     }
+}
+
+/// Log a panic caught at a Win32 callback boundary; unwinding across an
+/// `extern "system"` frame aborts the process with no log at all.
+pub(crate) fn log_panic(context: &str, payload: Box<dyn std::any::Any + Send>) {
+    let message = if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    };
+    tracing::error!(context, message, "panic caught at Win32 boundary");
 }
 
 /// Re-exported for `app` so it can translate raw mouse messages to

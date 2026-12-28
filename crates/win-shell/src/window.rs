@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, EndPaint, InvalidateRect, PAINTSTRUCT, ScreenToClient,
+    BeginPaint, ClientToScreen, CreateSolidBrush, DeleteObject, EndPaint, FillRect, HDC,
+    InvalidateRect, PAINTSTRUCT, ScreenToClient,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -41,8 +42,6 @@ pub(crate) struct ShellState {
     pub(crate) pinned: bool,
     /// `TME_LEAVE` is a one-shot request, so track whether it is armed.
     pub(crate) mouse_tracking: bool,
-    /// The separate dictionary-source list window; leaving onto it is not a hide.
-    pub(crate) list_hwnd: HWND,
     /// True once the pointer has entered the popup after it was shown
     /// (GoldenDict-ng's `mouseEnteredOnce`).
     pub(crate) pointer_entered: bool,
@@ -52,9 +51,6 @@ pub(crate) struct ShellState {
     pub(crate) previous_foreground: HWND,
     pub(crate) popup_size: (i32, i32),
     pub(crate) dpi: u32,
-    pub(crate) suggest: Option<HWND>,
-    /// Start x of a left-button drag inside the dictionary capsule.
-    pub(crate) drag_start: Option<i32>,
     pub(crate) theme: Theme,
 }
 
@@ -162,20 +158,18 @@ impl Windows {
             interactive: false,
             pinned: false,
             mouse_tracking: false,
-            list_hwnd: ptr::null_mut(),
             pointer_entered: false,
             hide_deadline: None,
             previous_foreground: ptr::null_mut(),
             popup_size: (w, h),
             dpi,
-            suggest: None,
-            drag_start: None,
             theme: Theme::Light,
         }));
         unsafe {
             SetWindowLongPtrW(host, GWLP_USERDATA, state as isize);
             SetWindowLongPtrW(popup, GWLP_USERDATA, state as isize);
         }
+        crate::search_box::create(popup, host, w, dpi);
 
         Ok(Self { host, popup, instance, state })
     }
@@ -274,6 +268,7 @@ impl Windows {
             }
         }
         state.popup_visible = false;
+        crate::search_box::reset_focus();
         state.mouse_tracking = false;
         state.pointer_entered = false;
         state.hide_deadline = None;
@@ -464,6 +459,15 @@ pub(crate) fn cursor_point() -> crate::Point {
 }
 
 unsafe extern "system" fn host_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        host_dispatch(hwnd, msg, wparam, lparam)
+    })) {
+        Ok(result) => result,
+        Err(payload) => { crate::log_panic("host_wndproc", payload); 0 }
+    }
+}
+
+unsafe fn host_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ShellState };
     match msg {
         WM_NCDESTROY => {
@@ -519,6 +523,15 @@ unsafe extern "system" fn host_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
 }
 
 unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        popup_dispatch(hwnd, msg, wparam, lparam)
+    })) {
+        Ok(result) => result,
+        Err(payload) => { crate::log_panic("popup_wndproc", payload); 0 }
+    }
+}
+
+unsafe fn popup_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ShellState };
     if state.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -527,6 +540,12 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
     match msg {
         WM_NCDESTROY => {
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+            0
+        }
+        WM_CLOSE => {
+            // Never destroy the popup: ShellState's handles and GWLP_USERDATA
+            // remain live for the process lifetime. Hide instead.
+            post_action(st.host, ACTION_HIDE, 0);
             0
         }
         WM_KEYDOWN if wparam as u32 == VK_ESCAPE => {
@@ -543,37 +562,23 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             post_action(st.host, ACTION_CLICK, lparam);
             0
         }
-        WM_MOUSEHWHEEL => {
-            st.emit(ShellEvent::TopbarWheel { delta: wheel_delta(wparam) });
+        WM_PARENTNOTIFY if (wparam & 0xFFFF) == WM_LBUTTONDOWN_MSG as usize => {
+            // Clicking the native search Edit sends WM_PARENTNOTIFY to the
+            // popup instead of WM_LBUTTONDOWN. Enter interactive mode so IME
+            // input is accepted.
+            post_action(st.host, ACTION_CLICK, lparam);
             0
         }
-        WM_MOUSEWHEEL => {
-            let delta = wheel_delta(wparam);
-            if in_capsule(hwnd, st.dpi) {
-                st.emit(ShellEvent::TopbarWheel { delta });
-            } else {
-                st.emit(ShellEvent::Mouse { msg, wparam, lparam });
-            }
+        WM_MOUSEHWHEEL | WM_MOUSEWHEEL => {
+            st.emit(ShellEvent::Mouse { msg, wparam, lparam });
             0
         }
         WM_MOUSEMOVE => {
             track_mouse_leave(hwnd, st);
-            if (wparam & MK_LBUTTON) != 0 {
-                if let Some(start) = st.drag_start {
-                    let x = crate::loword_lparam(lparam);
-                    let dx = x - start;
-                    if dx.abs() >= capsule_step(st.dpi) {
-                        st.drag_start = Some(x);
-                        st.emit(ShellEvent::TopbarDrag { dx });
-                        return 0;
-                    }
-                }
-            }
             st.emit(ShellEvent::Mouse { msg, wparam, lparam });
             0
         }
         WM_LBUTTONUP => {
-            st.drag_start = None;
             st.emit(ShellEvent::Mouse { msg, wparam, lparam });
             0
         }
@@ -607,13 +612,31 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     SWP_NOACTIVATE | SWP_NOZORDER,
                 );
             }
+            let mut cr: RECT = unsafe { std::mem::zeroed() };
+            unsafe { GetClientRect(hwnd, &mut cr) };
+            crate::search_box::layout(cr.right - cr.left, dpi);
             sync_from_wndproc(st);
             st.emit(ShellEvent::DpiChanged { dpi });
             0
         }
+        WM_ERASEBKGND => {
+            // Erase the whole client area before painting: with
+            // hbrBackground=null and InvalidateRect(..., 0), resizing left
+            // old scrollbars/text on screen (ghosting).
+            let mut rect: RECT = unsafe { std::mem::zeroed() };
+            unsafe { GetClientRect(hwnd, &mut rect) };
+            let brush = unsafe { CreateSolidBrush(0x00FF_FFFF) };
+            if !brush.is_null() {
+                unsafe { FillRect(wparam as HDC, &rect, brush); DeleteObject(brush) };
+            }
+            1
+        }
         WM_SIZE => {
+            let mut cr: RECT = unsafe { std::mem::zeroed() };
+            unsafe { GetClientRect(hwnd, &mut cr) };
+            crate::search_box::layout(cr.right - cr.left, st.dpi);
             sync_from_wndproc(st);
-            unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+            unsafe { InvalidateRect(hwnd, ptr::null(), 1) };
             0
         }
         WM_EXITSIZEMOVE => {
@@ -634,8 +657,10 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             let mut rect: RECT = unsafe { std::mem::zeroed() };
             unsafe { GetClientRect(hwnd, &mut rect) };
             let dpi = st.dpi;
-            crate::topbar::paint(hdc, rect.right - rect.left, dpi, st.theme, st.pinned);
+            // Paint the page first (a full repaint clears the client), then
+            // the native top bar on top so it never gets wiped.
             st.emit(ShellEvent::Repaint { hdc });
+            crate::topbar::paint(hdc, rect.right - rect.left, dpi, st.theme, st.pinned);
             unsafe { EndPaint(hwnd, &ps) };
             0
         }
@@ -654,7 +679,6 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
 
 const VK_ESCAPE: u32 = 0x1B;
 const WM_LBUTTONDOWN_MSG: u32 = 0x0201;
-const MK_LBUTTON: usize = 0x0001;
 
 pub(crate) const WM_APP_SHELL_ACTION: u32 = 0x8000 + 5;
 pub(crate) const ACTION_HIDE: usize = 1;
@@ -703,8 +727,6 @@ pub(crate) fn mouse_button_down() -> bool {
 /// unpinned, no mouse buttons are held, and the cursor really is outside.
 fn arm_hide_timer(hwnd: HWND, st: &mut ShellState) {
     if !st.popup_visible || st.pinned { return; }
-    let list_visible = !st.list_hwnd.is_null() && unsafe { IsWindowVisible(st.list_hwnd) } != 0;
-    if list_visible { st.hide_deadline = None; return; }
     if mouse_button_down() { st.hide_deadline = None; return; }
     let Some(rect) = client_rect_on_screen(hwnd) else { return; };
     if cursor_in_rect(cursor_point(), &rect) { st.hide_deadline = None; return; }
@@ -743,15 +765,13 @@ pub(crate) fn action_from_point(x: i32, y: i32, width: i32, dpi: u32) -> Option<
     if y < 0 || y > height {
         return None;
     }
-    // Left cluster: history back/forward, then the dictionary-source capsule.
+    // Left cluster: history back/forward; the space between them and the
+    // right-hand strip belongs to the search Edit and the HTCAPTION drag area.
     if x < icon {
         return Some(TopbarAction::HistoryBack);
     }
     if x < icon * 2 {
         return Some(TopbarAction::HistoryForward);
-    }
-    if x < icon * 8 {
-        return Some(TopbarAction::DictSource);
     }
     // Right-hand button strip is 6 icons.
     let first = width - icon * 6;
@@ -767,25 +787,4 @@ pub(crate) fn action_from_point(x: i32, y: i32, width: i32, dpi: u32) -> Option<
         5 => Some(TopbarAction::Close),
         _ => None,
     }
-}
-
-fn wheel_delta(wparam: WPARAM) -> i32 {
-    ((wparam >> 16) & 0xFFFF) as i16 as i32
-}
-
-fn capsule_step(dpi: u32) -> i32 {
-    crate::dpi::scale_size((40, 40), dpi).0
-}
-
-/// Wheel coordinates for WM_MOUSEWHEEL are screen-relative; convert them
-/// before checking the capsule region.
-fn in_capsule(hwnd: HWND, dpi: u32) -> bool {
-    let icon = crate::dpi::scale_size((40, 40), dpi).0;
-    let height = crate::dpi::scale_size((920, 46), dpi).1;
-    let mut p: POINT = unsafe { std::mem::zeroed() };
-    unsafe {
-        GetCursorPos(&mut p);
-        ScreenToClient(hwnd, &mut p);
-    }
-    p.y >= 0 && p.y < height && p.x >= icon * 2 && p.x < icon * 8
 }

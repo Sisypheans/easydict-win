@@ -27,7 +27,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::i18n::strings;
 use crate::window::{SharedHwnd, wide};
-use crate::{DictItemView, Result};
+use crate::Result;
 
 const CLASS: &str = "EasyDictWinSettings";
 const ID_TABS: u16 = 90;
@@ -619,7 +619,10 @@ fn selected(hwnd: HWND) -> Option<usize> {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    std::panic::catch_unwind(|| unsafe { dispatch(hwnd, msg, wparam, lparam) }).unwrap_or(0)
+    match std::panic::catch_unwind(|| unsafe { dispatch(hwnd, msg, wparam, lparam) }) {
+        Ok(result) => result,
+        Err(payload) => { crate::log_panic("settings_wndproc", payload); 0 }
+    }
 }
 
 unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -658,9 +661,4 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRES
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
-}
-
-/// Refresh the dictionary-source capsule from anywhere on the UI thread.
-pub fn set_dict_list_items(items: Vec<DictItemView>) {
-    crate::dict_list::set_items_global(items);
 }
