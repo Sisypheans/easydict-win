@@ -1,13 +1,16 @@
 //! Ultralight host: platform callbacks, CPU surface painting, event bridge.
 //!
 //! `!Send + !Sync`: `ULRenderer` / `ULView` are opaque C pointers that must
-//! stay on the UI thread. The `Sdk` loader is invoked lazily on first popup.
+//! stay on the UI thread. The `Sdk` loader is invoked lazily on first popup
+//! (idle warm-up) and the resulting host lives for the process lifetime.
 
 mod bridge;
 mod paint;
 mod platform;
 mod renderer;
 
+pub use bridge::subscribe_urls;
+pub use platform::{ResourceBacking, set_resource_backing};
 pub use renderer::{UlConfig, UlHost};
 
 #[derive(Debug, thiserror::Error)]

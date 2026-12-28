@@ -24,6 +24,10 @@ pub type ULMouseEvent = *mut c_void;
 pub type ULKeyEvent = *mut c_void;
 pub type ULScrollEvent = *mut c_void;
 
+/// `ULChangeURLCallback` / `ULUserDataDestroyCallback` from CAPI_View.h.
+pub type ULChangeURLCallback = unsafe extern "C" fn(*mut c_void, ULView, ULString);
+pub type ULUserDataDestroyCallback = unsafe extern "C" fn(*mut c_void);
+
 /// `ULIntRect` from CAPI_Defines.h.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]

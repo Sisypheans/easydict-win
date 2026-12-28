@@ -71,7 +71,7 @@ pub struct Sdk {
     // Platform handlers
     pub ul_platform_set_file_system: unsafe extern "C" fn(ULFileSystem),
     pub ul_enable_platform_font_loader: unsafe extern "C" fn(),
-    pub ul_enable_default_logger: unsafe extern "C" fn(),
+    pub ul_enable_default_logger: unsafe extern "C" fn(ULString),
 
     // Renderer lifecycle
     pub ul_create_renderer: unsafe extern "C" fn(ULConfig) -> ULRenderer,
@@ -113,6 +113,14 @@ pub struct Sdk {
     pub ul_view_go_back: unsafe extern "C" fn(ULView),
     pub ul_view_go_forward: unsafe extern "C" fn(ULView),
     pub ul_view_reload: unsafe extern "C" fn(ULView),
+    pub ul_view_set_max_render_fps: unsafe extern "C" fn(ULView, c_uint),
+    pub ul_view_set_visible: unsafe extern "C" fn(ULView, bool),
+    pub ul_view_set_change_url_callback: unsafe extern "C" fn(
+        ULView,
+        ULChangeURLCallback,
+        *mut c_void,
+        Option<ULUserDataDestroyCallback>,
+    ),
 
     // Input events (opaque handles passed by value)
     pub ul_create_mouse_event: unsafe extern "C" fn(c_uint, c_int, c_int, c_uint) -> ULMouseEvent,
@@ -191,7 +199,7 @@ impl Sdk {
 
                 ul_platform_set_file_system: sym!(ultralight, "ulPlatformSetFileSystem", unsafe extern "C" fn(ULFileSystem)),
                 ul_enable_platform_font_loader: sym!(appcore, "ulEnablePlatformFontLoader", unsafe extern "C" fn()),
-                ul_enable_default_logger: sym!(appcore, "ulEnableDefaultLogger", unsafe extern "C" fn()),
+                ul_enable_default_logger: sym!(appcore, "ulEnableDefaultLogger", unsafe extern "C" fn(ULString)),
 
                 ul_create_renderer: sym!(ultralight, "ulCreateRenderer", unsafe extern "C" fn(ULConfig) -> ULRenderer),
                 ul_destroy_renderer: sym!(ultralight, "ulDestroyRenderer", unsafe extern "C" fn(ULRenderer)),
@@ -230,6 +238,9 @@ impl Sdk {
                 ul_view_go_back: sym!(ultralight, "ulViewGoBack", unsafe extern "C" fn(ULView)),
                 ul_view_go_forward: sym!(ultralight, "ulViewGoForward", unsafe extern "C" fn(ULView)),
                 ul_view_reload: sym!(ultralight, "ulViewReload", unsafe extern "C" fn(ULView)),
+                ul_view_set_max_render_fps: sym!(ultralight, "ulViewSetMaxRenderFps", unsafe extern "C" fn(ULView, c_uint)),
+                ul_view_set_visible: sym!(ultralight, "ulViewSetVisible", unsafe extern "C" fn(ULView, bool)),
+                ul_view_set_change_url_callback: sym!(ultralight, "ulViewSetChangeURLCallback", unsafe extern "C" fn(ULView, ULChangeURLCallback, *mut c_void, Option<ULUserDataDestroyCallback>)),
 
                 ul_create_mouse_event: sym!(ultralight, "ulCreateMouseEvent", unsafe extern "C" fn(c_uint, c_int, c_int, c_uint) -> ULMouseEvent),
                 ul_destroy_mouse_event: sym!(ultralight, "ulDestroyMouseEvent", unsafe extern "C" fn(ULMouseEvent)),
