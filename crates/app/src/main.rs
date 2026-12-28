@@ -11,14 +11,17 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use dict_core::DictSource;
 use entry_render::{Providers, RenderOptions, Section, escape_html, render};
+use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
-use windows_sys::Win32::UI::WindowsAndMessaging::{PostQuitMessage, SW_SHOWNORMAL, WM_TIMER};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, PostQuitMessage, SW_SHOWNORMAL, WM_TIMER,
+};
 use win_shell::{
     DictItemView, DictRow, DictionaryOp, EventSink, SettingsValues, Shell, ShellEvent,
     Theme, TopbarAction, set_dict_list_items, show_settings,
@@ -62,7 +65,16 @@ struct QueryResult {
 struct TranslateRequest { id: u64, text: String }
 
 #[derive(Debug)]
-struct TranslateResult { id: u64, text: Option<String> }
+struct TranslateResult { id: u64, text: Option<String>, error: Option<String> }
+
+/// Android's EntryActivity empty states: not-found link, translating spinner
+/// text, and failure text that keeps the link available for a retry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OnlinePhase {
+    Idle,
+    Translating,
+    Failed(String),
+}
 
 fn sdk_dir() -> PathBuf {
     let candidates = [
@@ -95,19 +107,37 @@ fn build_pronouncer(config: &storage::Config) -> extras::tts::Pronouncer {
     extras::tts::Pronouncer::new(settings)
 }
 
-fn view_metrics(config: &storage::Config, dpi: u32) -> (u32, u32, f64, i32) {
+/// Physical client size of the popup. This is the single source of truth for
+/// the CPU surface: the top bar is painted with the same rect, so a resize or
+/// DPI change can never push the page outside the window.
+fn popup_client_size() -> (u32, u32) {
+    let hwnd = popup_hwnd();
+    if hwnd.is_null() { return (920, 600); }
+    let mut rect: RECT = unsafe { std::mem::zeroed() };
+    if unsafe { GetClientRect(hwnd, &mut rect) } == 0 { return (920, 600); }
+    ((rect.right - rect.left).max(1) as u32, (rect.bottom - rect.top).max(1) as u32)
+}
+
+fn view_metrics(config: &storage::Config, dpi: u32, client: (u32, u32)) -> (u32, u32, f64, i32) {
     let zoom = (config.zoom_percent as f64 / 100.0).max(0.5);
     let dpi_scale = dpi.max(48) as f64 / 96.0;
     // CAPI_View.h: the view size is in page units and the device scale is
-    // "the amount to scale page units to screen pixels". The CPU surface is
-    // therefore (view size * device_scale), and paint.rs blits it 1:1 into
-    // the popup whose physical size is (920, 554) * dpi_scale. Keep that
-    // invariant: zoom changes the page-unit count, never the surface size.
+    // "the amount to scale page units to screen pixels". paint.rs blits the
+    // surface 1:1 below the native top bar, so surface = client - topbar.
+    // Zoom changes the page-unit count, never the physical surface size.
     let scale = (dpi_scale * zoom).max(0.5);
-    let width = (920.0 / zoom).round().max(320.0) as u32;
-    let height = (554.0 / zoom).round().max(200.0) as u32;
     let top = (46.0 * dpi_scale).round() as i32;
+    let physical_h = (client.1 as i32 - top).max(1) as f64;
+    let width = (client.0 as f64 / scale).round().max(320.0) as u32;
+    let height = (physical_h / scale).round().max(200.0) as u32;
     (width, height, scale, top)
+}
+
+/// Keep the Ultralight view in sync with the real popup client rect.
+fn apply_view_metrics(host: &mut ul_host::UlHost, config: &storage::Config, dpi: u32) {
+    let (w, h, scale, top) = view_metrics(config, dpi, popup_client_size());
+    host.resize(w, h, scale);
+    host.set_viewport_top(top);
 }
 
 struct AppSink {
@@ -131,11 +161,16 @@ struct AppSink {
     current_word: String,
     current_sections: Vec<Section>,
     online_text: Option<String>,
+    online_phase: OnlinePhase,
+    has_online_engine: bool,
+    locale: String,
     history: Vec<String>,
     history_index: usize,
     active_dict: Option<u32>,
     warmup_pending: bool,
     last_purge: Instant,
+    last_url: String,
+    last_url_at: Instant,
 }
 
 impl AppSink {
@@ -145,6 +180,7 @@ impl AppSink {
         self.next_id += 1;
         self.latest_id = self.next_id;
         self.online_text = None;
+        self.online_phase = OnlinePhase::Idle;
         self.current_word = cleaned.clone();
         let _ = self.query_tx.send(QueryRequest::Lookup {
             id: self.next_id, text: cleaned, active_dict: self.active_dict,
@@ -153,7 +189,7 @@ impl AppSink {
 
     fn ensure_host(&mut self) {
         if self.host.is_some() { return; }
-        let (width, height, scale, top) = view_metrics(&self.config, self.dpi);
+        let (width, height, scale, top) = view_metrics(&self.config, self.dpi, popup_client_size());
         let mut cfg = ul_host::UlConfig {
             sdk_dir: sdk_dir(),
             cache_dir: storage::data_dir().join("cache"),
@@ -175,7 +211,8 @@ impl AppSink {
 
     /// Rebuild the page on the UI thread from the current sections.
     fn render_current(&mut self) {
-        let Some(host) = self.host.as_mut() else { return; };
+        // Build the page from immutable state first; only the final
+        // load_html needs the exclusive borrow of the Ultralight host.
         let set = self.dicts.read().ok().map(|g| Arc::clone(&g));
         let css = |dict_id: u32, href: &str| -> Option<String> {
             let set = set.as_ref()?;
@@ -191,13 +228,62 @@ impl AppSink {
         };
         let providers = Providers { css: &css, js: &js };
         let mut html = render(&self.current_sections, &providers, RenderOptions { show_anki_button: false });
+        if self.current_sections.is_empty() {
+            // Android's EntryActivity.showNotFound / showOnlineResult replace
+            // the whole entry view; there is no second "empty" message.
+            let replacement = if self.online_text.is_some() {
+                String::new()
+            } else {
+                self.online_state_html()
+            };
+            html = html.replace(EMPTY_STATE_MARKUP, &replacement);
+        }
+        let mut extra = String::new();
         if let Some(text) = &self.online_text {
-            html = html.replace("</body>", &format!("{}</body>", markdown_html(text)));
+            extra.push_str(&markdown_html(text));
         }
         if self.config.anki.enabled && !self.current_sections.is_empty() {
-            html = html.replace("</body>", "<div class=\"edc-section\"><a href=\"app://anki\">Add to Anki</a></div></body>");
+            extra.push_str("<div class=\"edc-section\"><a href=\"app://anki\">Add to Anki</a></div>");
         }
-        host.load_html(&html);
+        if !extra.is_empty() {
+            html = html.replace("</body>", &format!("{extra}</body>"));
+        }
+        if let Some(host) = self.host.as_mut() {
+            host.load_html(&html);
+        }
+    }
+
+    /// Empty-state text plus the clickable "translate online" link, mirroring
+    /// EntryActivity.showNotFound / startOnlineTranslate / its failure path.
+    fn online_state_html(&self) -> String {
+        let t = win_shell::strings();
+        let word = self.current_word.clone();
+        let link = || {
+            format!(
+                "<p><a href=\"app://translate\">{}</a></p>",
+                escape_html(&fill(t.online_translate_link, &word))
+            )
+        };
+        let mut out = String::from("<div class=\"edc-section\"><div class=\"edc-body\">");
+        match &self.online_phase {
+            OnlinePhase::Idle => {
+                out.push_str(&format!("<p>{}</p>", escape_html(&fill(t.online_not_found, &word))));
+                if self.has_online_engine {
+                    out.push_str(&link());
+                } else {
+                    out.push_str(&format!("<p>{}</p>", escape_html(t.online_no_engine)));
+                }
+            }
+            OnlinePhase::Translating => {
+                out.push_str(&format!("<p>{}</p>", escape_html(&fill(t.online_translating, &word))));
+            }
+            OnlinePhase::Failed(error) => {
+                out.push_str(&format!("<p>{}</p>", escape_html(&fill(t.online_failed, error))));
+                out.push_str(&link());
+            }
+        }
+        out.push_str("</div></div>");
+        out
     }
 
     fn poll_results(&mut self) {
@@ -215,12 +301,13 @@ impl AppSink {
                 self.history.push(result.word.clone());
                 self.history_index = self.history.len() - 1;
             }
-            if self.current_sections.is_empty() {
-                let _ = self.translate_tx.send(TranslateRequest {
-                    id: result.id, text: result.word.clone(),
-                });
-            } else if let Some(dict_title) = self.current_sections.first().map(|s| s.title.as_str()) {
-                self.speak_async(result.word.clone(), Some(dict_title.to_string()), true);
+            // Android shows a clickable "translate online" link on
+            // not-found; it does not fire a network request until the user
+            // selects it. Only a successful lookup auto-pronounces.
+            if !self.current_sections.is_empty() {
+                if let Some(dict_title) = self.current_sections.first().map(|s| s.title.as_str()) {
+                    self.speak_async(result.word.clone(), Some(dict_title.to_string()), true);
+                }
             }
         }
     }
@@ -228,15 +315,28 @@ impl AppSink {
     fn poll_translation(&mut self) {
         while let Ok(result) = self.translate_rx.try_recv() {
             if result.id != self.latest_id { continue; }
-            if let Some(text) = result.text {
-                self.online_text = Some(text);
-                self.render_current();
+            match (result.text, result.error) {
+                (Some(text), _) => {
+                    self.online_text = Some(text);
+                    self.online_phase = OnlinePhase::Idle;
+                }
+                (None, Some(error)) => {
+                    self.online_phase = OnlinePhase::Failed(error);
+                }
+                _ => {}
             }
+            self.render_current();
         }
     }
 
     fn poll_urls(&mut self) {
         while let Ok(url) = self.url_rx.try_recv() {
+            // OnChangeURL and BeginLoading can both report the same link.
+            if url == self.last_url && self.last_url_at.elapsed() < Duration::from_millis(300) {
+                continue;
+            }
+            self.last_url = url.clone();
+            self.last_url_at = Instant::now();
             let lower = url.to_ascii_lowercase();
             if let Some(key) = url.strip_prefix("sound://").or_else(|| url.strip_prefix("entry://")) {
                 if lower.starts_with("sound://") {
@@ -262,7 +362,12 @@ impl AppSink {
             } else if lower.starts_with("app://translate") {
                 let id = self.latest_id;
                 let text = self.current_word.clone();
-                if !text.is_empty() { let _ = self.translate_tx.send(TranslateRequest { id, text }); }
+                if !text.is_empty() && self.online_phase != OnlinePhase::Translating {
+                    self.online_text = None;
+                    self.online_phase = OnlinePhase::Translating;
+                    self.render_current();
+                    let _ = self.translate_tx.send(TranslateRequest { id, text });
+                }
             }
         }
     }
@@ -343,6 +448,7 @@ impl AppSink {
             anki_enabled: config.anki.enabled,
             volume_percent: (config.tts.volume * 100.0).round() as u32,
             auto_pronounce: config.tts.auto_pronounce,
+            online_engine_enabled: self.has_online_engine,
         };
         let rows: Vec<DictRow> = self.db.list().unwrap_or_default().iter().map(|d| DictRow {
             id: d.id,
@@ -368,6 +474,12 @@ impl AppSink {
         c.anki.model = v.anki_model;
         c.anki.enabled = v.anki_enabled;
         if let Err(e) = c.save(&storage::config_path()) { tracing::warn!(%e, "save config failed"); }
+        if v.online_engine_enabled != self.has_online_engine {
+            if set_online_engine_enabled(&self.locale, v.online_engine_enabled) {
+                self.has_online_engine = v.online_engine_enabled;
+                self.render_current();
+            }
+        }
         self.anki_client = extras::anki::Client::new(&self.config.anki.endpoint, None);
         self.pronouncer = Arc::new(build_pronouncer(&self.config));
         for op in result.operations {
@@ -381,9 +493,7 @@ impl AppSink {
         }
         self.rebuild_dicts();
         if let Some(host) = self.host.as_mut() {
-            let (w, h, scale, top) = view_metrics(&self.config, self.dpi);
-            host.resize(w, h, scale);
-            host.set_viewport_top(top);
+            apply_view_metrics(host, &self.config, self.dpi);
         }
         self.render_current();
     }
@@ -399,7 +509,9 @@ impl EventSink for AppSink {
             }
             ShellEvent::Shown { .. } => self.ensure_host(),
             ShellEvent::Hidden => {
-                self.latest_id = 0;
+                // Do not invalidate latest_id here: a translation started by
+                // a click can finish after the popup auto-hides, and the next
+                // lookup must still show that result.
                 if let Some(host) = self.host.as_mut() {
                     host.unfocus();
                     if self.last_purge.elapsed().as_secs() > self.config.renderer_idle_timeout_seconds as u64 {
@@ -443,12 +555,24 @@ impl EventSink for AppSink {
                 self.active_dict = Some(self.titles[next].0);
                 self.submit(self.current_word.clone());
             }
+            ShellEvent::Resized { .. } => {
+                if let Some(host) = self.host.as_mut() {
+                    apply_view_metrics(host, &self.config, self.dpi);
+                }
+                self.render_current();
+            }
+            ShellEvent::SizeCommitted => {
+                let (w, h) = popup_client_size();
+                self.config.window_width = w as i32;
+                self.config.window_height = h as i32;
+                if let Err(e) = self.config.save(&storage::config_path()) {
+                    tracing::warn!(%e, "save window size failed");
+                }
+            }
             ShellEvent::DpiChanged { dpi } => {
                 self.dpi = dpi;
                 if let Some(host) = self.host.as_mut() {
-                    let (w, h, scale, top) = view_metrics(&self.config, dpi);
-                    host.resize(w, h, scale);
-                    host.set_viewport_top(top);
+                    apply_view_metrics(host, &self.config, dpi);
                 }
                 self.render_current();
             }
@@ -506,6 +630,11 @@ fn doc_rows(docs: &[storage::DictDoc]) -> Vec<(i64, bool)> {
 }
 
 fn to_wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
+
+/// Must match entry_render::html::render's empty-state markup.
+const EMPTY_STATE_MARKUP: &str = "<div class=\"edc-empty\">No dictionaries imported yet.</div>";
+
+fn fill(template: &str, value: &str) -> String { template.replace("{}", value) }
 
 /// Minimal Markdown rendering for online translation results.
 fn markdown_html(text: &str) -> String {
@@ -587,8 +716,35 @@ fn translate_thread(rx: Receiver<TranslateRequest>, tx: Sender<TranslateResult>,
     };
     let translator = extras::online::Translator::new(Some(&config.proxy));
     while let Ok(req) = rx.recv() {
-        let text = translator.translate_first(&store, &req.text, &locale).ok();
-        let _ = tx.send(TranslateResult { id: req.id, text });
+        let result = match translator.translate_first(&store, &req.text, &locale) {
+            Ok(text) => TranslateResult { id: req.id, text: Some(text), error: None },
+            Err(e) => {
+                tracing::warn!(%e, "online translation failed");
+                TranslateResult { id: req.id, text: None, error: Some(e.to_string()) }
+            }
+        };
+        let _ = tx.send(result);
+    }
+}
+
+/// Android checks OnlineEngines.firstEnabled before offering the link.
+fn online_engine_enabled(locale: &str) -> bool {
+    let path = storage::data_dir().join("online_engines.json");
+    extras::online::EngineStore::open(&path, locale)
+        .map(|s| s.first_enabled().is_some())
+        .unwrap_or(false)
+}
+
+/// Settings -> Network toggles the first configured engine, mirroring
+/// OnlineEnginesActivity's enable/disable switch.
+fn set_online_engine_enabled(locale: &str, enabled: bool) -> bool {
+    let path = storage::data_dir().join("online_engines.json");
+    let Ok(mut store) = extras::online::EngineStore::open(&path, locale) else { return false; };
+    let Some(id) = store.first_enabled().map(|e| e.id.clone())
+        .or_else(|| store.list().first().map(|e| e.id.clone())) else { return false; };
+    match store.set_enabled(&id, enabled) {
+        Ok(()) => true,
+        Err(e) => { tracing::warn!(%e, "update online engine failed"); false }
     }
 }
 
@@ -639,11 +795,13 @@ fn main() -> anyhow::Result<()> {
         win_shell::Lang::ZhCn => "zh".to_string(),
         win_shell::Lang::En => "en".to_string(),
     };
-    std::thread::spawn(move || translate_thread(translate_rx, translate_result_tx, online_config, locale));
+    let thread_locale = locale.clone();
+    std::thread::spawn(move || translate_thread(translate_rx, translate_result_tx, online_config, thread_locale));
     let _ = query_sender.send(QueryRequest::Rebuild { set, titles: titles.clone() });
 
     let history = db.history_recent(50).unwrap_or_default();
     let history_index = history.len().saturating_sub(1);
+    let saved_size = (config.window_width, config.window_height);
     let sink = AppSink {
         query_tx, result_rx, translate_tx, translate_rx: translate_result_rx, url_rx,
         next_id: 0, latest_id: 0, theme: Theme::Light,
@@ -652,10 +810,17 @@ fn main() -> anyhow::Result<()> {
         config, db, dicts, titles, dict_rows: doc_rows(&docs),
         host: None, dpi: 96,
         current_word: String::new(), current_sections: Vec::new(), online_text: None,
+        online_phase: OnlinePhase::Idle, has_online_engine: online_engine_enabled(&locale),
+        locale: locale.clone(),
         history, history_index, active_dict: None,
         warmup_pending: true, last_purge: Instant::now(),
+        last_url: String::new(), last_url_at: Instant::now(),
     };
     let mut shell = Shell::new(Box::new(sink))?;
+    // Only the size is persisted; the position always follows the cursor.
+    if saved_size.0 > 0 && saved_size.1 > 0 {
+        shell.set_popup_size(saved_size.0, saved_size.1);
+    }
     let _ = HOST_HWND.set(shell.host() as usize);
     let _ = POPUP_HWND.set(shell.popup() as usize);
     let views: Vec<DictItemView> = docs.iter()
@@ -679,18 +844,18 @@ mod tests {
     #[test]
     fn view_metrics_keep_surface_in_physical_pixels() {
         let config = storage::Config::default();
-        let (w, h, scale, top) = view_metrics(&config, 96);
+        let (w, h, scale, top) = view_metrics(&config, 96, (920, 600));
         assert_eq!((w, h, top), (920, 554, 46));
         assert_eq!(scale, 1.0);
         assert_eq!((w as f64 * scale, h as f64 * scale), (920.0, 554.0));
 
-        let (w, h, scale, top) = view_metrics(&config, 120);
+        let (w, h, scale, top) = view_metrics(&config, 120, (1150, 750));
         assert_eq!((w, h, top), (920, 554, 58));
         assert_eq!(scale, 1.25);
         // 125% scaling: popup is 1150 physical pixels wide, surface too.
         assert_eq!((w as f64 * scale).round() as i32, 1150);
 
-        let (w, _, scale, top) = view_metrics(&config, 192);
+        let (w, _, scale, top) = view_metrics(&config, 192, (1840, 1200));
         assert_eq!((w, scale, top), (920, 2.0, 92));
         assert_eq!((w as f64 * scale).round() as i32, 1840);
     }
@@ -699,7 +864,7 @@ mod tests {
     fn zoom_changes_page_units_not_surface_size() {
         let mut config = storage::Config::default();
         config.zoom_percent = 125;
-        let (w, h, scale, _) = view_metrics(&config, 96);
+        let (w, h, scale, _) = view_metrics(&config, 96, (920, 600));
         assert_eq!((w, h), (736, 443));
         assert_eq!(scale, 1.25);
         assert_eq!((w as f64 * scale).round() as i32, 920);

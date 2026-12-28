@@ -9,6 +9,7 @@ mod dict_list;
 mod dpi;
 mod i18n;
 mod hotkey;
+mod icon;
 mod settings;
 mod theme;
 mod topbar;
@@ -75,6 +76,12 @@ pub enum ShellEvent {
     /// Drag across the dictionary capsule; dx is in physical pixels.
     TopbarDrag { dx: i32 },
     Mouse { msg: u32, wparam: usize, lparam: isize },
+    /// Physical client size of the popup changed (WM_SIZE / WM_DPICHANGED).
+    /// The app uses this to keep the CPU surface exactly the size of the
+    /// content viewport, so page units never spill outside the window.
+    Resized { width: u32, height: u32 },
+    /// WM_EXITSIZEMOVE: a user-driven resize/move finished, safe to persist.
+    SizeCommitted,
     DpiChanged { dpi: u32 },
     Repaint { hdc: HDC },
     ThemeChanged,
@@ -135,6 +142,16 @@ impl Shell {
 
     pub fn show_popup(&mut self, anchor: Point) {
         self.windows.show_popup(anchor);
+    }
+
+    /// Restore the user's saved popup size (physical pixels). Zero means the
+    /// DPI-scaled design default is kept.
+    pub fn set_popup_size(&mut self, width: i32, height: i32) {
+        self.windows.set_popup_size(width, height);
+    }
+
+    pub fn popup_size(&self) -> (i32, i32) {
+        self.windows.state().popup_size
     }
 
     pub fn hide_popup(&mut self) {
@@ -235,12 +252,26 @@ impl Shell {
                 continue;
             }
             if msg.message == tray::WM_APP_TRAY_CALLBACK {
-                let at = tray::anchor(msg.wParam).unwrap_or_else(cursor_position);
-                match tray::event(msg.lParam) {
+                let event = tray::event(msg.lParam);
+                // Docs: wParam holds the anchor only for NIN_SELECT,
+                // NIN_KEYSELECT and mouse messages. For a v4 WM_CONTEXTMENU
+                // callback (HIWORD(lParam) == icon id) it is undefined, so use
+                // the real cursor. The native WM_CONTEXTMENU forwarded by the
+                // host wndproc carries packed coordinates in wParam instead.
+                let at = if event == Some(tray::TrayEvent::ContextMenu)
+                    && ((msg.lParam >> 16) & 0xFFFF) != 0
+                {
+                    cursor_position()
+                } else {
+                    tray::anchor(msg.wParam).unwrap_or_else(cursor_position)
+                };
+                tracing::info!(event = msg.lParam, x = at.x, y = at.y, "tray callback");
+                match event {
                     Some(tray::TrayEvent::Select) => {
                         // Show the popup even without a lookup term; the empty
                         // state is rendered by entry-render. show_popup is
                         // idempotent and emits Shown so the host warms up.
+                        tracing::info!(x = at.x, y = at.y, "tray select: showing popup");
                         self.windows.show_popup(at);
                         continue;
                     }

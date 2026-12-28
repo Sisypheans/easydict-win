@@ -70,8 +70,10 @@ impl Default for Config {
             zoom_percent: 100,
             renderer_idle_timeout_seconds: 300,
             warm_up_renderer: true,
-            window_width: 920,
-            window_height: 600,
+            // Physical popup client size, persisted after the user resizes.
+            // 0 means "use the DPI-scaled design default" (first run).
+            window_width: 0,
+            window_height: 0,
             extra_dict_dirs: Vec::new(),
             sudachi_proxy: "http://127.0.0.1:7893".into(),
             anki: AnkiConfig::default(),

@@ -80,6 +80,13 @@ pub struct Strings {
     pub popup_hint_pin: &'static str,
     pub import_title: &'static str,
     pub import_filter: &'static str,
+    // Online translation empty states (Android EntryActivity.showNotFound).
+    pub online_translate_link: &'static str,
+    pub online_translating: &'static str,
+    pub online_failed: &'static str,
+    pub online_no_engine: &'static str,
+    pub online_not_found: &'static str,
+    pub chk_online_engine: &'static str,
 }
 
 const ZH_CN: Strings = Strings {
@@ -138,6 +145,12 @@ const ZH_CN: Strings = Strings {
     popup_hint_pin: "点击顶栏图钉可置顶，置顶后不再自动隐藏。",
     import_title: "导入词典",
     import_filter: "词典文件 (*.mdx;*.mdd;*.css;*.js)\0*.mdx;*.mdd;*.css;*.js\0所有文件\0*.*\0\0",
+    online_translate_link: "在线翻译 {}",
+    online_translating: "正在翻译 {}",
+    online_failed: "在线翻译失败：{}",
+    online_no_engine: "没有启用的在线翻译引擎，请在设置中配置",
+    online_not_found: "未找到 {}",
+    chk_online_engine: "启用在线翻译引擎",
 };
 
 const EN: Strings = Strings {
@@ -196,6 +209,12 @@ const EN: Strings = Strings {
     popup_hint_pin: "Click the pin on the top bar to keep the popup visible.",
     import_title: "Import dictionaries",
     import_filter: "Dictionary files (*.mdx;*.mdd;*.css;*.js)\0*.mdx;*.mdd;*.css;*.js\0All files\0*.*\0\0",
+    online_translate_link: "Translate {} online",
+    online_translating: "Translating {}",
+    online_failed: "Online translation failed: {}",
+    online_no_engine: "No online translation engine is enabled. Configure one in Settings.",
+    online_not_found: "Not found: {}",
+    chk_online_engine: "Enable online translation engine",
 };
 
 static STRINGS: OnceLock<Strings> = OnceLock::new();

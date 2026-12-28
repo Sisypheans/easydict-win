@@ -12,7 +12,7 @@
 
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -45,6 +45,7 @@ const ID_ANKI_ENDPOINT: u16 = 204;
 const ID_ANKI_DECK: u16 = 205;
 const ID_ANKI_MODEL: u16 = 206;
 const ID_VOLUME: u16 = 207;
+const ID_ONLINE_ENGINE: u16 = 208;
 const ID_WARMUP: u16 = 300;
 const ID_ANKI_ENABLED: u16 = 301;
 const ID_AUTO_PRONOUNCE: u16 = 302;
@@ -96,6 +97,8 @@ pub struct SettingsValues {
     pub anki_enabled: bool,
     pub volume_percent: u32,
     pub auto_pronounce: bool,
+    /// Whether the first configured online translation engine is enabled.
+    pub online_engine_enabled: bool,
 }
 
 /// One row in the dictionary list, keyed by the SQLite document id.
@@ -138,11 +141,17 @@ struct State {
     saved: bool,
 }
 
-static STATE: OnceLock<Mutex<Option<State>>> = OnceLock::new();
+const GWLP_USERDATA: i32 = -21;
 
-fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
-    let mut guard = STATE.get_or_init(|| Mutex::new(None)).lock().ok()?;
-    Some(f(guard.as_mut()?))
+/// State is owned by the settings window through GWLP_USERDATA, exactly like
+/// the popup shell. A global Mutex must not be used here: ShowWindow and
+/// SendMessageW synchronously dispatch WM_COMMAND / WM_NOTIFY back into this
+/// window procedure, so holding a non-reentrant lock across them deadlocks
+/// the UI thread (that was the tab-switch freeze).
+fn with_state<R>(hwnd: HWND, f: impl FnOnce(&mut State) -> R) -> Option<R> {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State };
+    if ptr.is_null() { return None; }
+    Some(f(unsafe { &mut *ptr }))
 }
 
 fn control(state: &State, id: u16) -> HWND {
@@ -173,7 +182,7 @@ pub fn show_settings(parent: HWND, values: SettingsValues, rows: Vec<DictRow>) -
     center(parent, hwnd);
     let font = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
     let controls = create_controls(hwnd, instance, font, &values, &rows);
-    *STATE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(State {
+    let state = Box::into_raw(Box::new(State {
         window: SharedHwnd(hwnd),
         controls,
         rows,
@@ -182,8 +191,9 @@ pub fn show_settings(parent: HWND, values: SettingsValues, rows: Vec<DictRow>) -
         active_page: 0,
         done: false,
         saved: false,
-    });
-    with_state(|st| apply_page(st, 0));
+    }));
+    unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize) };
+    apply_page(hwnd, 0);
     unsafe {
         EnableWindow(parent, 0);
         ShowWindow(hwnd, SW_SHOW);
@@ -196,14 +206,25 @@ pub fn show_settings(parent: HWND, values: SettingsValues, rows: Vec<DictRow>) -
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        if with_state(|st| st.done).unwrap_or(true) { break; }
+        if with_state(hwnd, |st| st.done).unwrap_or(true) { break; }
     }
+    // Take ownership back before destroying the window so WM_NCDESTROY
+    // cannot free the state we still need to read the result from.
+    let owned = unsafe {
+        let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
+        if !p.is_null() {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            Some(Box::from_raw(p))
+        } else {
+            None
+        }
+    };
     unsafe {
         DestroyWindow(hwnd);
         EnableWindow(parent, 1);
         SetForegroundWindow(parent);
     }
-    let state = STATE.get().and_then(|m| m.lock().ok()).and_then(|mut g| g.take()).unwrap_or_else(|| State {
+    let state = owned.unwrap_or_else(|| Box::new(State {
         window: SharedHwnd(ptr::null_mut()),
         controls: Vec::new(),
         rows: Vec::new(),
@@ -212,7 +233,7 @@ pub fn show_settings(parent: HWND, values: SettingsValues, rows: Vec<DictRow>) -
         active_page: 0,
         done: true,
         saved: false,
-    });
+    }));
     Ok(SettingsResult { saved: state.saved, values: state.values, operations: state.operations })
 }
 
@@ -221,7 +242,7 @@ fn defaults() -> SettingsValues {
         double_click_window_ms: 500, zoom_percent: 100, renderer_idle_timeout_seconds: 300,
         warm_up_renderer: true, proxy: String::new(), anki_endpoint: String::new(),
         anki_deck: String::new(), anki_model: String::new(), anki_enabled: false,
-        volume_percent: 100, auto_pronounce: true,
+        volume_percent: 100, auto_pronounce: true, online_engine_enabled: true,
     }
 }
 
@@ -232,12 +253,12 @@ fn register_class(instance: HINSTANCE) -> Result<()> {
         style: 0,
         lpfnWndProc: Some(wndproc),
         cbClsExtra: 0, cbWndExtra: 0, hInstance: instance,
-        hIcon: ptr::null_mut(),
+        hIcon: crate::icon::app_icon(),
         hCursor: unsafe { LoadCursorW(ptr::null_mut(), IDC_ARROW) },
         hbrBackground: (COLOR_BTNFACE as usize + 1) as HBRUSH,
         lpszMenuName: ptr::null(),
         lpszClassName: class.as_ptr(),
-        hIconSm: ptr::null_mut(),
+        hIconSm: crate::icon::app_icon(),
     };
     if unsafe { RegisterClassExW(&wc) } == 0 && unsafe { GetLastError() } != 1410 {
         return Err(crate::Error::Win32("RegisterClassExW(settings) failed"));
@@ -353,6 +374,8 @@ fn create_controls(
     add!(out, parent, instance, font, "BUTTON", t.group_network, group, 0, PAGE_NETWORK, 20, 48, 680, 392);
     label(&mut out, parent, instance, font, t.lbl_proxy, PAGE_NETWORK, 36, 88, 200, 22);
     edit(&mut out, parent, instance, font, ID_PROXY, &values.proxy, PAGE_NETWORK, 36, 116, 620, 26);
+    check(&mut out, parent, instance, font, ID_ONLINE_ENGINE, t.chk_online_engine,
+        values.online_engine_enabled, PAGE_NETWORK, 36, 166, 620, 24);
 
     // Page 6: AnkiConnect.
     add!(out, parent, instance, font, "BUTTON", t.group_anki, group, 0, PAGE_ANKI, 20, 48, 680, 392);
@@ -392,11 +415,18 @@ fn check(out: &mut Vec<Control>, parent: HWND, instance: HINSTANCE, font: HGDIOB
     }
 }
 
-fn apply_page(state: &mut State, index: u8) {
-    state.active_page = index;
-    for c in &state.controls {
-        let visible = c.page == 0 || c.page == index + 1;
-        unsafe { ShowWindow(c.hwnd.0, if visible { SW_SHOW } else { SW_HIDE }) };
+/// ShowWindow can synchronously dispatch WM_COMMAND / WM_NOTIFY back into
+/// this window procedure, so snapshot the visibility first and release the
+/// state borrow before touching Win32.
+fn apply_page(hwnd: HWND, index: u8) {
+    let snapshot: Vec<(HWND, bool)> = with_state(hwnd, |st| {
+        st.active_page = index;
+        st.controls.iter()
+            .map(|c| (c.hwnd.0, c.page == 0 || c.page == index + 1))
+            .collect()
+    }).unwrap_or_default();
+    for (h, visible) in snapshot {
+        unsafe { ShowWindow(h, if visible { SW_SHOW } else { SW_HIDE }) };
     }
 }
 
@@ -409,43 +439,53 @@ fn list_add(list: HWND, row: &DictRow) {
     unsafe { SendMessageW(list, LB_ADDSTRING, 0, text.as_ptr() as isize) };
 }
 
-fn refresh_list(state: &State) {
-    let list = control(state, ID_LIST);
+fn control_hwnd(hwnd: HWND, id: u16) -> HWND {
+    with_state(hwnd, |s| control(s, id)).unwrap_or(ptr::null_mut())
+}
+
+fn refresh_list(hwnd: HWND) {
+    let list = control_hwnd(hwnd, ID_LIST);
+    let labels: Vec<String> = with_state(hwnd, |s| s.rows.iter().map(|r| list_label(r)).collect())
+        .unwrap_or_default();
     let selected = unsafe { SendMessageW(list, LB_GETCURSEL, 0, 0) } as i32;
     unsafe { SendMessageW(list, LB_RESETCONTENT, 0, 0) };
-    for row in &state.rows { list_add(list, row); }
-    if selected >= 0 && (selected as usize) < state.rows.len() {
+    for label in &labels {
+        let text = wide(label);
+        unsafe { SendMessageW(list, LB_ADDSTRING, 0, text.as_ptr() as isize) };
+    }
+    if selected >= 0 && (selected as usize) < labels.len() {
         unsafe { SendMessageW(list, LB_SETCURSEL, selected as usize, 0) };
     }
 }
 
-fn text_of(state: &State, id: u16) -> String {
-    let hwnd = control(state, id);
+fn text_of(hwnd: HWND, id: u16) -> String {
+    let control = control_hwnd(hwnd, id);
     let mut buf = [0u16; 512];
-    let n = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    let n = unsafe { GetWindowTextW(control, buf.as_mut_ptr(), buf.len() as i32) };
     if n <= 0 { return String::new(); }
     String::from_utf16_lossy(&buf[..n as usize])
 }
 
-fn number_of(state: &State, id: u16) -> u32 { text_of(state, id).trim().parse().unwrap_or(0) }
+fn number_of(hwnd: HWND, id: u16) -> u32 { text_of(hwnd, id).trim().parse().unwrap_or(0) }
 
-fn checked(state: &State, id: u16) -> bool {
-    unsafe { SendMessageW(control(state, id), BM_GETCHECK, 0, 0) == BST_CHECKED as isize }
+fn checked(hwnd: HWND, id: u16) -> bool {
+    unsafe { SendMessageW(control_hwnd(hwnd, id), BM_GETCHECK, 0, 0) == BST_CHECKED as isize }
 }
 
-fn collect_values(state: &State) -> SettingsValues {
+fn collect_values(hwnd: HWND) -> SettingsValues {
     SettingsValues {
-        double_click_window_ms: number_of(state, ID_DBLCLICK).clamp(100, 2000),
-        zoom_percent: number_of(state, ID_ZOOM).clamp(50, 200),
-        renderer_idle_timeout_seconds: number_of(state, ID_IDLE).clamp(10, 3600),
-        warm_up_renderer: checked(state, ID_WARMUP),
-        proxy: text_of(state, ID_PROXY),
-        anki_endpoint: text_of(state, ID_ANKI_ENDPOINT),
-        anki_deck: text_of(state, ID_ANKI_DECK),
-        anki_model: text_of(state, ID_ANKI_MODEL),
-        anki_enabled: checked(state, ID_ANKI_ENABLED),
-        volume_percent: number_of(state, ID_VOLUME).clamp(0, 100),
-        auto_pronounce: checked(state, ID_AUTO_PRONOUNCE),
+        double_click_window_ms: number_of(hwnd, ID_DBLCLICK).clamp(100, 2000),
+        zoom_percent: number_of(hwnd, ID_ZOOM).clamp(50, 200),
+        renderer_idle_timeout_seconds: number_of(hwnd, ID_IDLE).clamp(10, 3600),
+        warm_up_renderer: checked(hwnd, ID_WARMUP),
+        proxy: text_of(hwnd, ID_PROXY),
+        anki_endpoint: text_of(hwnd, ID_ANKI_ENDPOINT),
+        anki_deck: text_of(hwnd, ID_ANKI_DECK),
+        anki_model: text_of(hwnd, ID_ANKI_MODEL),
+        anki_enabled: checked(hwnd, ID_ANKI_ENABLED),
+        volume_percent: number_of(hwnd, ID_VOLUME).clamp(0, 100),
+        auto_pronounce: checked(hwnd, ID_AUTO_PRONOUNCE),
+        online_engine_enabled: checked(hwnd, ID_ONLINE_ENGINE),
     }
 }
 
@@ -474,46 +514,75 @@ fn pick_files(parent: HWND) -> Vec<PathBuf> {
     parts[1..].iter().map(|name| dir.join(name)).collect()
 }
 
-fn handle_command(state: &mut State, id: u16) {
+/// Every state access is a short borrow that ends before any Win32 call, so
+/// synchronous WM_COMMAND / WM_NOTIFY re-entry cannot create aliasing.
+fn handle_command(hwnd: HWND, id: u16) {
     match id {
-        ID_IMPORT => { /* handled in dispatch: the file picker runs without the state lock */ }
+        ID_IMPORT => {
+            let paths = pick_files(hwnd);
+            with_state(hwnd, |s| {
+                for path in paths {
+                    let name = path.file_name()
+                        .map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let row = DictRow { id: next_temp_id(s), name, enabled: true };
+                    s.operations.push(DictionaryOp::Import(path));
+                    s.rows.push(row);
+                }
+            });
+            refresh_list(hwnd);
+        }
         ID_REMOVE => {
-            if let Some(index) = selected(state) {
-                let row = state.rows.remove(index);
-                state.operations.push(DictionaryOp::Remove(row.id));
-                refresh_list(state);
+            let index = selected(hwnd);
+            let removed = with_state(hwnd, |s| {
+                index.and_then(|index| {
+                    (index < s.rows.len()).then(|| s.rows.remove(index).id)
+                })
+            }).flatten();
+            if let Some(row_id) = removed {
+                with_state(hwnd, |s| s.operations.push(DictionaryOp::Remove(row_id)));
+                refresh_list(hwnd);
             }
         }
         ID_TOGGLE => {
-            if let Some(index) = selected(state) {
-                let row = &mut state.rows[index];
-                row.enabled = !row.enabled;
-                let (id, enabled) = (row.id, row.enabled);
-                state.operations.push(DictionaryOp::SetEnabled(id, enabled));
-                refresh_list(state);
+            let index = selected(hwnd);
+            let changed = with_state(hwnd, |s| {
+                index.and_then(|index| s.rows.get_mut(index).map(|row| {
+                    row.enabled = !row.enabled;
+                    (row.id, row.enabled)
+                }))
+            }).flatten();
+            if let Some((row_id, enabled)) = changed {
+                with_state(hwnd, |s| s.operations.push(DictionaryOp::SetEnabled(row_id, enabled)));
+                refresh_list(hwnd);
             }
         }
         ID_UP | ID_DOWN => {
-            if let Some(index) = selected(state) {
+            let index = selected(hwnd);
+            let moved = with_state(hwnd, |s| {
+                let index = index?;
                 let target = if id == ID_UP { index.checked_sub(1) } else { Some(index + 1) };
-                if let Some(t) = target.filter(|t| *t < state.rows.len()) {
-                    state.rows.swap(index, t);
-                    state.operations.push(DictionaryOp::Reorder(state.rows.iter().map(|r| r.id).collect()));
-                    let list = control(state, ID_LIST);
-                    refresh_list(state);
-                    unsafe { SendMessageW(list, LB_SETCURSEL, t, 0) };
-                }
+                let t = target.filter(|t| *t < s.rows.len())?;
+                s.rows.swap(index, t);
+                let ids = s.rows.iter().map(|r| r.id).collect::<Vec<_>>();
+                s.operations.push(DictionaryOp::Reorder(ids));
+                Some(t)
+            }).flatten();
+            if let Some(t) = moved {
+                refresh_list(hwnd);
+                let list = control_hwnd(hwnd, ID_LIST);
+                unsafe { SendMessageW(list, LB_SETCURSEL, t, 0) };
             }
         }
         ID_SAVE => {
-            state.values = collect_values(state);
-            state.saved = true;
-            state.done = true;
-            unsafe { PostQuitMessage(0) };
+            let values = collect_values(hwnd);
+            with_state(hwnd, |s| { s.values = values; s.saved = true; s.done = true; });
+            // Wake the nested modal loop without posting WM_QUIT to the
+            // thread: the outer shell loop must stay alive.
+            unsafe { PostMessageW(hwnd, WM_NULL, 0, 0) };
         }
         ID_CANCEL | 2 => {
-            state.done = true;
-            unsafe { PostQuitMessage(0) };
+            with_state(hwnd, |s| { s.done = true; });
+            unsafe { PostMessageW(hwnd, WM_NULL, 0, 0) };
         }
         _ => {}
     }
@@ -524,9 +593,10 @@ fn next_temp_id(state: &State) -> i64 {
     state.rows.iter().map(|r| r.id).min().unwrap_or(0).saturating_sub(1)
 }
 
-fn selected(state: &State) -> Option<usize> {
-    let index = unsafe { SendMessageW(control(state, ID_LIST), LB_GETCURSEL, 0, 0) };
-    (index >= 0 && (index as usize) < state.rows.len()).then_some(index as usize)
+fn selected(hwnd: HWND) -> Option<usize> {
+    let index = unsafe { SendMessageW(control_hwnd(hwnd, ID_LIST), LB_GETCURSEL, 0, 0) };
+    let len = with_state(hwnd, |s| s.rows.len()).unwrap_or(0);
+    (index >= 0 && (index as usize) < len).then_some(index as usize)
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -537,40 +607,33 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRES
     unsafe {
         match msg {
             WM_COMMAND => {
-                let id = (wparam & 0xFFFF) as u16;
-                if id == ID_IMPORT {
-                    // The picker runs its own message loop; never hold STATE
-                    // while it can dispatch back into this wndproc.
-                    let owner = with_state(|s| s.window.0).unwrap_or(hwnd);
-                    let paths = pick_files(owner);
-                    with_state(|s| {
-                        for path in paths {
-                            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                            let row = DictRow { id: next_temp_id(s), name, enabled: true };
-                            s.operations.push(DictionaryOp::Import(path));
-                            s.rows.push(row);
-                        }
-                        refresh_list(s);
-                    });
-                } else {
-                    with_state(|s| handle_command(s, id));
-                }
+                handle_command(hwnd, (wparam & 0xFFFF) as u16);
                 0
             }
             WM_NOTIFY => {
                 if lparam != 0 {
                     let hdr = &*(lparam as *const NMHDR);
                     if hdr.idFrom == ID_TABS as usize && hdr.code == TCN_SELCHANGE {
-                        let tab = with_state(|s| control(s, ID_TABS)).unwrap_or(ptr::null_mut());
+                        let tab = control_hwnd(hwnd, ID_TABS);
                         let index = SendMessageW(tab, TCM_GETCURSEL, 0, 0) as u8;
-                        with_state(|s| apply_page(s, index));
+                        apply_page(hwnd, index);
                     }
                 }
                 0
             }
             WM_CLOSE => {
-                with_state(|s| { s.done = true; });
-                PostQuitMessage(0);
+                with_state(hwnd, |s| { s.done = true; });
+                PostMessageW(hwnd, WM_NULL, 0, 0);
+                0
+            }
+            WM_NCDESTROY => {
+                // Defensive cleanup if the modal loop was left without
+                // taking the state back first.
+                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
+                if !p.is_null() {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    drop(Box::from_raw(p));
+                }
                 0
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),

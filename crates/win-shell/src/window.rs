@@ -10,7 +10,9 @@ use std::ptr;
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
-use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT, ScreenToClient};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, ScreenToClient,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -23,7 +25,7 @@ use crate::{Error, EventSink, Point, Result, ShellEvent, Theme, TopbarAction};
 const GWLP_USERDATA: i32 = -21;
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 const DWMWCP_ROUNDSMALL: u32 = 2;
-const TPM_WORKAREA: u32 = 0x0008;
+const TPM_WORKAREA: u32 = 0x0001_0000;
 const POPUP_CLASS: &str = "EasyDictWinPopup";
 const HOST_CLASS: &str = "EasyDictWinHost";
 
@@ -120,7 +122,11 @@ impl Windows {
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 popup_class.as_ptr(),
                 popup_title.as_ptr(),
-                WS_POPUP | WS_VISIBLE,
+                // WS_THICKFRAME gives the native sizing borders and lets
+                // DefWindowProc drive the move/size modal loop from
+                // WM_NCLBUTTONDOWN. Without it a WS_POPUP has no non-client
+                // area and HTCAPTION / HT*SIZE hit tests are ignored.
+                WS_POPUP | WS_THICKFRAME | WS_VISIBLE,
                 0,
                 0,
                 w,
@@ -138,6 +144,9 @@ impl Windows {
         unsafe {
             ShowWindow(popup, SW_HIDE);
             set_round_corners(popup);
+            let icon = crate::icon::app_icon();
+            SendMessageW(popup, WM_SETICON, 0, icon as isize); // ICON_SMALL
+            SendMessageW(popup, WM_SETICON, 1, icon as isize); // ICON_BIG
         }
 
         let state = Box::into_raw(Box::new(ShellState {
@@ -172,11 +181,19 @@ impl Windows {
 
     /// Show the popup near `anchor` without taking foreground focus.
     pub(crate) fn show_popup(&mut self, anchor: Point) {
-        let state = self.state();
-        if !state.popup_visible {
-            state.previous_foreground = unsafe { GetForegroundWindow() };
+        if !self.state().popup_visible {
+            self.state().previous_foreground = unsafe { GetForegroundWindow() };
         }
-        let rect = popup_position(anchor, state.popup_size);
+        // popup_position and SetWindowPos work in window-rect coordinates,
+        // while popup_size tracks the client rect. Use the real window rect so
+        // showing the popup cannot shrink it by the WS_THICKFRAME borders.
+        let mut wr: RECT = unsafe { std::mem::zeroed() };
+        let window_size = if unsafe { GetWindowRect(self.popup, &mut wr) } != 0 {
+            (wr.right - wr.left, wr.bottom - wr.top)
+        } else {
+            self.state().popup_size
+        };
+        let rect = popup_position(anchor, window_size);
         unsafe {
             SetWindowPos(
                 self.popup,
@@ -189,12 +206,47 @@ impl Windows {
             );
             ShowWindow(self.popup, SW_SHOWNOACTIVATE);
         }
+        // SetWindowPos sends WM_SIZE synchronously; call this as a guard for
+        // the case where Windows kept the size but changed the frame metrics.
+        self.sync_client_size();
+        let state = self.state();
         state.popup_visible = true;
         // Arming TME_LEAVE happens on the first WM_MOUSEMOVE: a popup that
         // appears while the pointer is elsewhere must not vanish instantly.
         state.mouse_tracking = false;
         state.pointer_entered = false;
         state.emit(ShellEvent::Shown { anchor });
+    }
+
+    /// Apply a saved size (physical pixels) and publish the resulting client
+    /// rect. `WM_SIZE` normally does this for us; this covers startup restore.
+    pub(crate) fn set_popup_size(&mut self, width: i32, height: i32) {
+        if width <= 0 || height <= 0 { return; }
+        // The saved value is a client size; SetWindowPos takes the window
+        // rect, so add the current non-client border thickness.
+        unsafe {
+            let mut wr: RECT = std::mem::zeroed();
+            let mut cr: RECT = std::mem::zeroed();
+            if GetWindowRect(self.popup, &mut wr) == 0 || GetClientRect(self.popup, &mut cr) == 0 {
+                return;
+            }
+            let dx = (wr.right - wr.left) - (cr.right - cr.left);
+            let dy = (wr.bottom - wr.top) - (cr.bottom - cr.top);
+            SetWindowPos(
+                self.popup,
+                ptr::null_mut(),
+                0, 0, width + dx, height + dy,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE,
+            );
+        }
+        self.sync_client_size();
+    }
+
+    /// Read the real client rect and emit a Resized event whenever it differs
+    /// from the cached size. All top-bar painting, hit testing and view sizing
+    /// must derive from this single source of truth.
+    pub(crate) fn sync_client_size(&mut self) {
+        sync_from_wndproc(self.state());
     }
 
     pub(crate) fn hide_popup(&mut self) {
@@ -270,12 +322,12 @@ fn register_class(instance: HINSTANCE, name: &str, proc: WNDPROC) -> Result<()> 
         cbClsExtra: 0,
         cbWndExtra: 0,
         hInstance: instance,
-        hIcon: ptr::null_mut(),
+        hIcon: crate::icon::app_icon(),
         hCursor: unsafe { LoadCursorW(ptr::null_mut(), IDC_ARROW) },
         hbrBackground: ptr::null_mut(),
         lpszMenuName: ptr::null(),
         lpszClassName: class_name.as_ptr(),
-        hIconSm: ptr::null_mut(),
+        hIconSm: crate::icon::app_icon(),
     };
     let atom = unsafe { RegisterClassExW(&class) };
     if atom == 0 {
@@ -332,11 +384,74 @@ const SPI_GETWORKAREA: u32 = 0x0030;
 const GWL_EXSTYLE: i32 = -20;
 const CS_HREDRAW: u32 = 0x0002;
 const CS_VREDRAW: u32 = 0x0001;
+const WM_SIZE: u32 = 0x0005;
+const WM_NCHITTEST: u32 = 0x0084;
+const WM_EXITSIZEMOVE: u32 = 0x0232;
+const WM_GETMINMAXINFO: u32 = 0x0024;
+const HTCLIENT: isize = 1;
+const HTCAPTION: isize = 2;
+
+#[repr(C)]
+struct MinMaxInfo {
+    pt_reserved: POINT,
+    pt_max_size: POINT,
+    pt_max_position: POINT,
+    pt_min_track_size: POINT,
+    pt_max_track_size: POINT,
+}
+
+/// Keep the cached size equal to the real client rect and publish changes.
+/// Called from WM_SIZE / WM_DPICHANGED inside the window procedure.
+fn sync_from_wndproc(st: &mut ShellState) {
+    let mut rect: RECT = unsafe { std::mem::zeroed() };
+    if unsafe { GetClientRect(st.popup, &mut rect) } == 0 { return; }
+    let size = (rect.right - rect.left, rect.bottom - rect.top);
+    if st.popup_size == size { return; }
+    st.popup_size = size;
+    st.emit(ShellEvent::Resized {
+        width: size.0.max(0) as u32,
+        height: size.1.max(0) as u32,
+    });
+}
+
+/// Let DefWindowProc handle the WS_THICKFRAME borders first (it returns
+/// HT*SIZE for the native resize handles), then turn the empty part of the
+/// top bar into an HTCAPTION drag handle. Top-bar buttons stay HTCLIENT so
+/// their clicks still go through ACTION_CLICK.
+fn hit_test(hwnd: HWND, st: &mut ShellState, lparam: isize) -> LRESULT {
+    let native = unsafe { DefWindowProcW(hwnd, WM_NCHITTEST, 0, lparam) };
+    if native != HTCLIENT { return native; }
+    let x = (lparam & 0xFFFF) as i16 as i32;
+    let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+    let mut p = POINT { x, y };
+    unsafe { ScreenToClient(hwnd, &mut p) };
+    let mut rect: RECT = unsafe { std::mem::zeroed() };
+    if unsafe { GetClientRect(hwnd, &mut rect) } == 0 { return HTCLIENT; }
+    let bar = crate::dpi::scale_size((920, 46), st.dpi).1;
+    if p.y >= 0 && p.y < bar && p.x >= 0 && p.x < rect.right
+        && action_from_point(p.x, p.y, rect.right, st.dpi).is_none()
+    {
+        return HTCAPTION;
+    }
+    HTCLIENT
+}
 
 /// Convert a Rust string to a NUL-terminated UTF-16 buffer.
 /// The returned Vec must outlive the Win32 call that consumes the pointer.
 pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// GET_X_LPARAM / GET_Y_LPARAM packed into a WPARAM-compatible value.
+pub(crate) fn packed_cursor() -> usize {
+    let p = cursor_point();
+    ((p.y as i16 as u16 as usize) << 16) | (p.x as i16 as u16 as usize)
+}
+
+pub(crate) fn cursor_point() -> crate::Point {
+    let mut p: POINT = unsafe { std::mem::zeroed() };
+    unsafe { GetCursorPos(&mut p) };
+    crate::Point { x: p.x, y: p.y }
 }
 
 unsafe extern "system" fn host_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -356,11 +471,18 @@ unsafe extern "system" fn host_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             // Windows may deliver a right click on the v4 tray icon as a
             // native WM_CONTEXTMENU instead of the callback message. Route it
             // through the same path, keeping the screen coordinates in wParam.
+            // Keyboard-generated WM_CONTEXTMENU uses -1 for both axes; fall
+            // back to the real cursor position in that case.
+            let packed = if (lparam as u32) == 0xFFFF_FFFF {
+                packed_cursor()
+            } else {
+                lparam as usize
+            };
             unsafe {
                 PostMessageW(
                     hwnd,
                     crate::tray::WM_APP_TRAY_CALLBACK,
-                    lparam as usize,
+                    packed,
                     WM_CONTEXTMENU as isize,
                 )
             };
@@ -454,8 +576,6 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         WM_DPICHANGED => {
             let dpi = (wparam as u32) & 0xFFFF;
             let suggested = unsafe { *(lparam as *const RECT) };
-            let size = crate::dpi::scale_size((920, 600), dpi);
-            st.popup_size = size;
             st.dpi = dpi;
             unsafe {
                 SetWindowPos(
@@ -468,15 +588,34 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     SWP_NOACTIVATE | SWP_NOZORDER,
                 );
             }
+            sync_from_wndproc(st);
             st.emit(ShellEvent::DpiChanged { dpi });
             0
         }
+        WM_SIZE => {
+            sync_from_wndproc(st);
+            unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+            0
+        }
+        WM_EXITSIZEMOVE => {
+            st.emit(ShellEvent::SizeCommitted);
+            0
+        }
+        WM_GETMINMAXINFO => {
+            let info = unsafe { &mut *(lparam as *mut MinMaxInfo) };
+            let (w, h) = crate::dpi::scale_size((420, 260), st.dpi);
+            info.pt_min_track_size.x = w;
+            info.pt_min_track_size.y = h;
+            0
+        }
+        WM_NCHITTEST => hit_test(hwnd, st, lparam),
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-            let width = st.popup_size.0;
+            let mut rect: RECT = unsafe { std::mem::zeroed() };
+            unsafe { GetClientRect(hwnd, &mut rect) };
             let dpi = st.dpi;
-            crate::topbar::paint(hdc, width, dpi, st.theme, st.pinned);
+            crate::topbar::paint(hdc, rect.right - rect.left, dpi, st.theme, st.pinned);
             st.emit(ShellEvent::Repaint { hdc });
             unsafe { EndPaint(hwnd, &ps) };
             0
