@@ -20,3 +20,6 @@ base64.workspace = true
 http.workspace = true
 rand.workspace = true
 tungstenite.workspace = true
+rustls.workspace = true
+webpki-roots.workspace = true
+time.workspace = true
