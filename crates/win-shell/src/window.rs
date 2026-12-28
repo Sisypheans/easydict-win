@@ -7,16 +7,17 @@
 
 use std::ffi::c_void;
 use std::ptr;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, ScreenToClient,
+    BeginPaint, ClientToScreen, EndPaint, InvalidateRect, PAINTSTRUCT, ScreenToClient,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    GetAsyncKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -42,8 +43,12 @@ pub(crate) struct ShellState {
     pub(crate) mouse_tracking: bool,
     /// The separate dictionary-source list window; leaving onto it is not a hide.
     pub(crate) list_hwnd: HWND,
-    /// True once the pointer has entered the popup after it was shown.
+    /// True once the pointer has entered the popup after it was shown
+    /// (GoldenDict-ng's `mouseEnteredOnce`).
     pub(crate) pointer_entered: bool,
+    /// Deadline of the one-shot hide timer; `None` means no countdown.
+    /// The Win32 timer polls cursor geometry and cancels it on re-entry.
+    pub(crate) hide_deadline: Option<Instant>,
     pub(crate) previous_foreground: HWND,
     pub(crate) popup_size: (i32, i32),
     pub(crate) dpi: u32,
@@ -159,6 +164,7 @@ impl Windows {
             mouse_tracking: false,
             list_hwnd: ptr::null_mut(),
             pointer_entered: false,
+            hide_deadline: None,
             previous_foreground: ptr::null_mut(),
             popup_size: (w, h),
             dpi,
@@ -211,10 +217,12 @@ impl Windows {
         self.sync_client_size();
         let state = self.state();
         state.popup_visible = true;
-        // Arming TME_LEAVE happens on the first WM_MOUSEMOVE: a popup that
-        // appears while the pointer is elsewhere must not vanish instantly.
+        // GoldenDict-ng resets mouseEnteredOnce and starts polling only when
+        // the popup is freshly shown; a stale WM_MOUSELEAVE from the previous
+        // showing must not hide the new one.
         state.mouse_tracking = false;
         state.pointer_entered = false;
+        state.hide_deadline = None;
         state.emit(ShellEvent::Shown { anchor });
     }
 
@@ -268,6 +276,7 @@ impl Windows {
         state.popup_visible = false;
         state.mouse_tracking = false;
         state.pointer_entered = false;
+        state.hide_deadline = None;
         state.emit(ShellEvent::Hidden);
     }
 
@@ -467,21 +476,33 @@ unsafe extern "system" fn host_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
             1
         }
+        crate::tray::WM_APP_TRAY_CALLBACK => {
+            // The shell can deliver the icon callback with SendMessage. Such
+            // non-queued messages reach this wndproc while the thread is
+            // waiting in GetMessageW, so Shell::run's queue filter never sees
+            // them. Re-post under a dedicated id to make them queued.
+            tracing::info!(wparam, lparam, "tray callback delivered to wndproc");
+            unsafe {
+                PostMessageW(hwnd, crate::tray::WM_APP_TRAY_DISPATCH, wparam, lparam)
+            };
+            0
+        }
         WM_CONTEXTMENU => {
             // Windows may deliver a right click on the v4 tray icon as a
             // native WM_CONTEXTMENU instead of the callback message. Route it
             // through the same path, keeping the screen coordinates in wParam.
             // Keyboard-generated WM_CONTEXTMENU uses -1 for both axes; fall
             // back to the real cursor position in that case.
-            let packed = if (lparam as u32) == 0xFFFF_FFFF {
+            let packed = if (lparam as u32) == 0xFFFF_FFFF || lparam == -1 {
                 packed_cursor()
             } else {
                 lparam as usize
             };
+            tracing::info!(packed, "tray WM_CONTEXTMENU delivered to wndproc");
             unsafe {
                 PostMessageW(
                     hwnd,
-                    crate::tray::WM_APP_TRAY_CALLBACK,
+                    crate::tray::WM_APP_TRAY_DISPATCH,
                     packed,
                     WM_CONTEXTMENU as isize,
                 )
@@ -563,14 +584,12 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         WM_MOUSELEAVE => {
             // TME_LEAVE is one-shot: re-arm on the next WM_MOUSEMOVE.
             st.mouse_tracking = false;
-            // Unpinned popups mirror GoldenDict-ng's scan popup: leaving the
-            // window hides it immediately. Pin and the dictionary-source
-            // list are the only exceptions; WM_TIMER covers the case where
-            // the list disappears while the pointer is still outside.
-            let list_visible = !st.list_hwnd.is_null() && unsafe { IsWindowVisible(st.list_hwnd) } != 0;
-            if !st.pinned && !list_visible {
-                post_action(st.host, ACTION_HIDE, 0);
-            }
+            // GoldenDict-ng's leaveEvent never hides directly: combo boxes
+            // and window moves generate spurious leave events, so it checks
+            // the cursor coordinates and mouse buttons, then starts a
+            // 400 ms one-shot timer. The shell's timer poll cancels it when
+            // the pointer is back inside (enterEvent).
+            arm_hide_timer(hwnd, st);
             0
         }
         WM_DPICHANGED => {
@@ -625,7 +644,8 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             0
         }
         WM_KILLFOCUS => {
-            post_action(st.host, ACTION_HIDE, 0);
+            // Focus loss alone is not a hide reason in GoldenDict-ng (the
+            // popup is no-activate by default). The geometry poll decides.
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -639,6 +659,59 @@ const MK_LBUTTON: usize = 0x0001;
 pub(crate) const WM_APP_SHELL_ACTION: u32 = 0x8000 + 5;
 pub(crate) const ACTION_HIDE: usize = 1;
 pub(crate) const ACTION_CLICK: usize = 2;
+
+/// GoldenDict-ng's hideTimer interval (scanpopup.cc): a one-shot 400 ms
+/// countdown, cancelled whenever the pointer is back inside the popup.
+pub(crate) const HIDE_GRACE: Duration = Duration::from_millis(400);
+/// Before the pointer has entered once, GoldenDict-ng allows a 60 px
+/// proximity band around the frame and only hides when it is farther away.
+pub(crate) const HIDE_PROXIMITY: i32 = 60;
+
+/// Client rect in screen coordinates: Qt's `geometry()` equivalent, so the
+/// WS_THICKFRAME non-client border is not treated as part of the popup.
+pub(crate) fn client_rect_on_screen(hwnd: HWND) -> Option<RECT> {
+    let mut rect: RECT = unsafe { std::mem::zeroed() };
+    if unsafe { GetClientRect(hwnd, &mut rect) } == 0 { return None; }
+    let mut origin = POINT { x: 0, y: 0 };
+    if unsafe { ClientToScreen(hwnd, &mut origin) } == 0 { return None; }
+    Some(RECT {
+        left: origin.x,
+        top: origin.y,
+        right: origin.x + (rect.right - rect.left),
+        bottom: origin.y + (rect.bottom - rect.top),
+    })
+}
+
+pub(crate) fn cursor_in_rect(p: Point, rect: &RECT) -> bool {
+    p.x >= rect.left && p.x < rect.right && p.y >= rect.top && p.y < rect.bottom
+}
+
+/// `QApplication::mouseButtons() == Qt::NoButton` equivalent: a drag or
+/// resize in progress must never be interrupted by the hide countdown.
+pub(crate) fn mouse_button_down() -> bool {
+    const VK_LBUTTON: i32 = 0x01;
+    const VK_RBUTTON: i32 = 0x02;
+    const VK_MBUTTON: i32 = 0x04;
+    unsafe {
+        [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
+            .iter()
+            .any(|&vk| (GetAsyncKeyState(vk) as u16 & 0x8000) != 0)
+    }
+}
+
+/// GoldenDict-ng's `leaveEvent`: start the one-shot hide timer only when
+/// unpinned, no mouse buttons are held, and the cursor really is outside.
+fn arm_hide_timer(hwnd: HWND, st: &mut ShellState) {
+    if !st.popup_visible || st.pinned { return; }
+    let list_visible = !st.list_hwnd.is_null() && unsafe { IsWindowVisible(st.list_hwnd) } != 0;
+    if list_visible { st.hide_deadline = None; return; }
+    if mouse_button_down() { st.hide_deadline = None; return; }
+    let Some(rect) = client_rect_on_screen(hwnd) else { return; };
+    if cursor_in_rect(cursor_point(), &rect) { st.hide_deadline = None; return; }
+    if st.hide_deadline.is_none() {
+        st.hide_deadline = Some(Instant::now() + HIDE_GRACE);
+    }
+}
 
 /// Ask Windows for a one-shot `WM_MOUSELEAVE`. Called only from
 /// `WM_MOUSEMOVE`, so a popup that appears away from the pointer stays visible

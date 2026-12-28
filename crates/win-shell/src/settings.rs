@@ -519,14 +519,21 @@ fn pick_files(parent: HWND) -> Vec<PathBuf> {
 fn handle_command(hwnd: HWND, id: u16) {
     match id {
         ID_IMPORT => {
-            let paths = pick_files(hwnd);
+            let mut paths = pick_files(hwnd);
+            // Android's DictManagerActivity.importBatch order: mdx first,
+            // then mdd / css / js so resources pair with the new dictionary.
+            paths.sort_by_key(|p| import_priority(p));
             with_state(hwnd, |s| {
                 for path in paths {
-                    let name = path.file_name()
-                        .map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    let row = DictRow { id: next_temp_id(s), name, enabled: true };
+                    // Resource files are registered but never get their own
+                    // row: the list contains dictionaries (MDX) only.
+                    if is_mdx(&path) {
+                        let name = path.file_name()
+                            .map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        let row = DictRow { id: next_temp_id(s), name, enabled: true };
+                        s.rows.push(row);
+                    }
                     s.operations.push(DictionaryOp::Import(path));
-                    s.rows.push(row);
                 }
             });
             refresh_list(hwnd);
@@ -585,6 +592,18 @@ fn handle_command(hwnd: HWND, id: u16) {
             unsafe { PostMessageW(hwnd, WM_NULL, 0, 0) };
         }
         _ => {}
+    }
+}
+
+fn is_mdx(path: &PathBuf) -> bool {
+    path.extension().map(|e| e.to_string_lossy().eq_ignore_ascii_case("mdx")).unwrap_or(false)
+}
+
+/// Dictionary first, then its companion files in Android's import order.
+fn import_priority(path: &PathBuf) -> u8 {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "mdx" => 0, "mdd" => 1, "css" => 2, "js" => 3, _ => 4,
     }
 }
 

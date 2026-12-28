@@ -16,6 +16,7 @@
 use std::ptr;
 
 use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::HICON;
 use windows_sys::Win32::UI::Shell::{NOTIFYICONDATAW, Shell_NotifyIconW};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -36,6 +37,10 @@ pub(crate) const CMD_SETTINGS: u32 = 1;
 pub(crate) const CMD_EXIT: u32 = 2;
 
 pub(crate) const WM_APP_TRAY_CALLBACK: u32 = 0x8000 + 4;
+/// Re-posted by the host window procedure for callbacks delivered with
+/// SendMessage: non-queued messages are dispatched to the wndproc directly
+/// and never surface in `GetMessageW`, so `Shell::run` cannot see them.
+pub(crate) const WM_APP_TRAY_DISPATCH: u32 = 0x8000 + 7;
 
 #[repr(C)]
 struct NotifyIconData {
@@ -122,21 +127,41 @@ impl TrayIcon {
         } else {
             anchor
         };
+        tracing::info!(x = at.x, y = at.y, "tray menu opening");
         unsafe {
             AppendMenuW(menu, 0, CMD_SETTINGS as usize, settings.as_ptr());
             AppendMenuW(menu, 0, CMD_EXIT as usize, exit.as_ptr());
-            SetForegroundWindow(self.hwnd);
+            // A hidden host window cannot reliably become the foreground
+            // window, and a menu owned by a non-foreground window does not
+            // dismiss on outside clicks. Use a 1x1 visible tool popup as the
+            // owner, then tear it down after the modal menu loop.
+            let class = crate::window::wide("STATIC");
+            let owner = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class.as_ptr(),
+                ptr::null(),
+                WS_POPUP,
+                -1, -1, 1, 1,
+                ptr::null_mut(), ptr::null_mut(), GetModuleHandleW(ptr::null()), ptr::null(),
+            );
+            let target = if owner.is_null() {
+                self.hwnd
+            } else {
+                ShowWindow(owner, SW_SHOWNOACTIVATE);
+                SetForegroundWindow(owner);
+                owner
+            };
             let cmd = TrackPopupMenuEx(
                 menu,
                 TPM_RETURNCMD | TPM_RIGHTBUTTON,
                 at.x,
                 at.y,
-                self.hwnd,
+                target,
                 ptr::null_mut(),
             );
-            // The documented workaround for menus owned by a hidden window:
-            // force the menu's modal loop to exit so it cannot stay on screen.
-            PostMessageW(self.hwnd, WM_NULL, 0, 0);
+            // Force the menu's modal loop to exit so it cannot stay on screen.
+            PostMessageW(target, WM_NULL, 0, 0);
+            if !owner.is_null() { DestroyWindow(owner); }
             DestroyMenu(menu);
             tracing::info!(cmd, x = at.x, y = at.y, "tray context menu closed");
             match cmd as u32 {

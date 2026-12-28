@@ -164,22 +164,47 @@ impl Shell {
         self.dict_list.set_items(items);
     }
 
-    /// Equivalent of GoldenDict-ng's application-wide event filter: after
-    /// the pointer has entered the popup once, poll on the 30 ms timer and
-    /// hide when it is outside the popup and the dictionary-source list.
-    /// This covers the case where the list closes while the pointer is away.
+    /// GoldenDict-ng's `mouseGrabPoll` / `reactOnMouseMove` (scanpopup.cc),
+    /// driven by the existing 30 ms WM_TIMER: the cursor coordinates are
+    /// authoritative, never a leave event alone. Inside the popup cancels
+    /// the countdown and marks `mouseEnteredOnce`; outside, a held mouse
+    /// button cancels it too. Before the first entry, leaving the 60 px
+    /// proximity band hides immediately; after that, the 400 ms one-shot
+    /// timer decides. Pinned popups and the dictionary-source list are
+    /// excluded, as in `pinButtonClicked` / `uninterceptMouse`.
     fn check_auto_hide(&mut self) {
+        let popup = self.windows.popup;
         let st = self.windows.state();
-        if !st.popup_visible || st.pinned || !st.pointer_entered { return; }
+        if !st.popup_visible || st.pinned { return; }
         let list_visible = !st.list_hwnd.is_null() && unsafe { IsWindowVisible(st.list_hwnd) } != 0;
-        if list_visible { return; }
-        let mut p: POINT = unsafe { std::mem::zeroed() };
-        unsafe { GetCursorPos(&mut p) };
-        let mut rect: RECT = unsafe { std::mem::zeroed() };
-        if unsafe { GetWindowRect(self.windows.popup, &mut rect) } == 0 { return; }
-        if p.x < rect.left || p.x >= rect.right || p.y < rect.top || p.y >= rect.bottom {
-            self.hide_popup();
+        if list_visible { st.hide_deadline = None; return; }
+        let Some(rect) = window::client_rect_on_screen(popup) else { return; };
+        let cursor = cursor_position();
+        if window::cursor_in_rect(cursor, &rect) {
+            st.hide_deadline = None;
+            st.pointer_entered = true;
+            return;
         }
+        if window::mouse_button_down() { st.hide_deadline = None; return; }
+        if !st.pointer_entered {
+            let near = RECT {
+                left: rect.left - window::HIDE_PROXIMITY,
+                top: rect.top - window::HIDE_PROXIMITY,
+                right: rect.right + window::HIDE_PROXIMITY,
+                bottom: rect.bottom + window::HIDE_PROXIMITY,
+            };
+            if !window::cursor_in_rect(cursor, &near) { self.hide_popup(); return; }
+            // Within the proximity band the popup stays until the pointer
+            // has entered once (upstream starts no countdown in this case).
+            return;
+        }
+        // Upstream's reactOnMouseMove starts hideTimer whenever an entered
+        // pointer is outside the frame; leaveEvent is not the only trigger.
+        if st.hide_deadline.is_none() {
+            st.hide_deadline = Some(std::time::Instant::now() + window::HIDE_GRACE);
+        }
+        let expired = matches!(st.hide_deadline, Some(deadline) if std::time::Instant::now() >= deadline);
+        if expired { self.hide_popup(); }
     }
 
     /// Runs the Win32 message loop until `TrayExit` or `WM_QUIT`.
@@ -230,6 +255,7 @@ impl Shell {
                             if matches!(action, TopbarAction::Pin) {
                                 let st = self.windows.state();
                                 st.pinned = !st.pinned;
+                                if st.pinned { st.hide_deadline = None; }
                                 unsafe { InvalidateRect(self.windows.popup, ptr::null(), 0) };
                             }
                             self.windows.state().emit(ShellEvent::Topbar(action));
@@ -251,7 +277,9 @@ impl Shell {
                 self.tray.restore();
                 continue;
             }
-            if msg.message == tray::WM_APP_TRAY_CALLBACK {
+            if msg.message == tray::WM_APP_TRAY_CALLBACK
+                || msg.message == tray::WM_APP_TRAY_DISPATCH
+            {
                 let event = tray::event(msg.lParam);
                 // Docs: wParam holds the anchor only for NIN_SELECT,
                 // NIN_KEYSELECT and mouse messages. For a v4 WM_CONTEXTMENU
