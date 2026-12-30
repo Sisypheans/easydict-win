@@ -9,8 +9,11 @@ mod db;
 
 use std::path::PathBuf;
 
-pub use config::{AnkiConfig, Config, OnlineConfig, TtsConfig, install_dir, sudachi_dir};
-pub use db::{Db, DictDoc, DocKind};
+pub use config::{
+    AnkiConfig, Config, OnlineConfig, SudachiPrefs, TtsConfig, install_dir, load_sudachi_prefs,
+    save_sudachi_prefs, sudachi_dir, sudachi_prefs_path, ocr_dir,
+};
+pub use db::{Db, DictDoc, DocKind, FavoriteEntry, HistoryEntry};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -30,6 +33,48 @@ pub fn db_path() -> PathBuf { data_dir().join("easydict.db") }
 
 pub fn ensure_data_dir() -> Result<(), Error> {
     std::fs::create_dir_all(data_dir()).map_err(|e| Error::Config(e.to_string()))
+}
+
+/// Write a file through a same-directory temporary file and an atomic replace.
+pub fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(".tmp");
+    let temp = PathBuf::from(tmp_name);
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&temp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let from: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
+        let to: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let ok = unsafe {
+            MoveFileExW(
+                from.as_ptr(),
+                to.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = std::fs::remove_file(&temp);
+            return Err(err);
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(&temp, path)
+    }
 }
 
 /// Open the app's default database, creating the data directory first.

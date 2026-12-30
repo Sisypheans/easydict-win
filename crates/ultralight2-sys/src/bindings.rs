@@ -29,6 +29,18 @@ pub type ULScrollEvent = *mut c_void;
 pub type ULChangeURLCallback = unsafe extern "C" fn(*mut c_void, ULView, ULString);
 pub type ULBeginLoadingCallback =
     unsafe extern "C" fn(*mut c_void, ULView, u64, bool, ULString);
+pub type ULJSAPI = *mut c_void;
+pub type ULJSContext = *mut c_void;
+pub type ULJSValue = *mut c_void;
+/// `ULJSFunctionCallback` from CAPI_JSValue.h.
+pub type ULJSFunctionCallback = unsafe extern "C" fn(
+    *mut c_void,
+    ULJSContext,
+    ULJSValue,
+    *const ULJSValue,
+    usize,
+    *mut ULJSValue,
+) -> ULJSValue;
 pub type ULUserDataDestroyCallback = unsafe extern "C" fn(*mut c_void);
 
 /// `ULIntRect` from CAPI_Defines.h.

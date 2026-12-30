@@ -11,7 +11,7 @@ const PROXY: &str = "http://127.0.0.1:7893";
 fn edge_tts_streams_mp3() {
     let root = std::env::temp_dir().join("easydict-live-tts");
     let cache = AudioCache::new(&root);
-    let synth = Synthesizer::new(&cache, Some(PROXY), BaiduCredentials::default());
+    let synth = Synthesizer::new(&cache, Some(PROXY), BaiduCredentials::default(), "");
     let audio = synth.synthesize(Engine::Microsoft, "hello", "en-US", 1.0, 1.0).unwrap();
     assert_eq!(audio.extension, "mp3");
     assert!(audio.bytes.len() > 1024, "audio too short: {}", audio.bytes.len());
@@ -25,7 +25,7 @@ fn edge_tts_streams_mp3() {
 fn local_sapi_tts_writes_wav() {
     let root = std::env::temp_dir().join("easydict-live-tts");
     let cache = AudioCache::new(&root);
-    let synth = Synthesizer::new(&cache, Some(PROXY), BaiduCredentials::default());
+    let synth = Synthesizer::new(&cache, Some(PROXY), BaiduCredentials::default(), "");
     let audio = synth.synthesize(Engine::Local, "hello", "en-US", 1.0, 1.0).unwrap();
     assert_eq!(audio.extension, "wav");
     assert!(audio.bytes.starts_with(b"RIFF"));
@@ -46,6 +46,7 @@ fn baidu_tts_streams_mp3() {
     let synth = Synthesizer::new(
         &cache, Some(PROXY),
         BaiduCredentials { api_key: key, secret_key: secret, ..Default::default() },
+        "",
     );
     let audio = synth.synthesize(Engine::Baidu, "你好", "zh-CN", 1.0, 1.0).unwrap();
     assert!(audio.bytes.len() > 1024);

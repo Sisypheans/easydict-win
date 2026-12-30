@@ -6,11 +6,16 @@
 //! Android app; only the transport differs (HTTP JSON instead of a content
 //! provider).
 
+mod extract;
 mod note;
+mod style;
 
+pub use extract::{DictEntry, extract as extract_entry};
 pub use note::{EntryGroup, Field, NoteFields, build_multi, detect_lang, highlight_context};
+pub use style::{AnkiStyle, FontSize, Template, base_template};
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -26,13 +31,6 @@ pub const ANKI_CONNECT_VERSION: u32 = 6;
 pub const NOTE_FIELDS: &[&str] = &[
     "Word", "Phonetic", "RawEntry", "Audio", "Image", "Source", "SourceId", "Context", "Lang",
 ];
-
-const CARD_CSS: &str = r#"
-.card { font-family: "Segoe UI", "Microsoft YaHei", sans-serif; font-size: 18px; text-align: center; }
-.ed-dict, .ed-def-page { text-align: left; }
-.ed-query { color: #c00; }
-.front-phonetic { color: #666; font-size: 0.9em; }
-"#;
 
 #[derive(Debug, Clone)]
 pub struct Note {
@@ -69,9 +67,17 @@ impl Note {
 }
 
 #[derive(Debug, Clone)]
+struct SyncedModel {
+    model: String,
+    style: AnkiStyle,
+    fields: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct Client {
     endpoint: String,
     proxy: Option<String>,
+    synced: Arc<Mutex<Option<SyncedModel>>>,
 }
 
 impl Client {
@@ -79,7 +85,14 @@ impl Client {
         Self {
             endpoint: endpoint.into().trim_end_matches('/').to_string(),
             proxy: proxy.map(str::to_string),
+            synced: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Drop the cached note-type layout so the next `ensure_model_with_style`
+    /// verifies against Anki again.
+    pub fn invalidate_synced_model(&self) {
+        if let Ok(mut g) = self.synced.lock() { *g = None; }
     }
 
     pub fn endpoint(&self) -> &str { &self.endpoint }
@@ -131,18 +144,28 @@ impl Client {
         Ok(self.call("createDeck", Some(json!({ "deck": deck })))?.as_u64().unwrap_or(0))
     }
 
-    /// Create the EasyDict note type with the same field names and a minimal
-    /// card template, then return the fields in Anki's order.
+    /// Create the EasyDict note type from the bundled apkg template with the
+    /// user's style transforms applied, then return the fields in Anki's order.
     pub fn create_model(&self, model: &str) -> Result<Vec<String>> {
+        self.create_model_with_style(model, &AnkiStyle::default())
+    }
+
+    pub fn create_model_with_style(&self, model: &str, style: &AnkiStyle) -> Result<Vec<String>> {
+        let template = style.template();
+        let mut templates = serde_json::Map::new();
+        templates.insert(
+            template.name.clone(),
+            json!({ "Front": template.qfmt, "Back": template.afmt }),
+        );
         self.call("createModel", Some(json!({
             "modelName": model,
             "inOrderFields": NOTE_FIELDS,
-            "css": CARD_CSS,
+            "css": template.css,
             "isCloze": false,
             "cardTemplates": [{
-                "Name": "EasyDict",
-                "Front": "{{#Phonetic}}<div class=\"front-phonetic\">{{Phonetic}}</div>{{/Phonetic}}<main>{{Word}}</main>",
-                "Back": "{{FrontSide}}<hr id=answer><div class=\"ed-dict\">{{RawEntry}}</div>{{#Context}}<div>{{Context}}</div>{{/Context}}"
+                "Name": template.name,
+                "Front": template.qfmt,
+                "Back": template.afmt
             }]
         })))?;
         self.model_field_names(model)
@@ -150,10 +173,78 @@ impl Client {
 
     /// Returns the model's field order, creating the note type when missing.
     pub fn ensure_model(&self, model: &str) -> Result<Vec<String>> {
-        if self.model_names()?.iter().any(|m| m == model) {
-            return self.model_field_names(model);
+        self.ensure_model_with_style(model, &AnkiStyle::default())
+    }
+
+    /// Ensure the note type exists and its card template/CSS match the current
+    /// style, mirroring `AnkiDroidClient.syncLayout`. Successful syncs are
+    /// memoized per (model, style) so every added note doesn't pay four extra
+    /// AnkiConnect round-trips; settings changes/endpoint changes create a new
+    /// client, and `invalidate_synced_model` forces a re-check after failures.
+    pub fn ensure_model_with_style(&self, model: &str, style: &AnkiStyle) -> Result<Vec<String>> {
+        if let Ok(guard) = self.synced.lock() {
+            if let Some(s) = guard.as_ref() {
+                if s.model == model && s.style == *style {
+                    return Ok(s.fields.clone());
+                }
+            }
         }
-        self.create_model(model)
+        if !self.model_names()?.iter().any(|m| m == model) {
+            let fields = self.create_model_with_style(model, style)?;
+            if let Ok(mut g) = self.synced.lock() {
+                *g = Some(SyncedModel { model: model.to_string(), style: style.clone(), fields: fields.clone() });
+            }
+            return Ok(fields);
+        }
+        let template = style.template();
+        let model_templates = self.call("modelTemplates", Some(json!({ "modelName": model })))?;
+        // `modelTemplates` returns { "<model>": { "<card>": { "Front", "Back" } } };
+        // tolerate a direct card map as well for older AnkiConnect builds.
+        let card_map = model_templates
+            .get(model)
+            .and_then(Value::as_object)
+            .or_else(|| model_templates.as_object())
+            .and_then(|outer| {
+                if outer.contains_key(&template.name) {
+                    Some(outer)
+                } else {
+                    outer.values().find_map(Value::as_object)
+                }
+            });
+        let current_card = card_map
+            .and_then(|cards| cards.get(&template.name))
+            .or_else(|| card_map.and_then(|cards| cards.values().next()));
+        let templates_match = current_card
+            .map(|card| {
+                card.get("Front").and_then(Value::as_str) == Some(template.qfmt.as_str())
+                    && card.get("Back").and_then(Value::as_str) == Some(template.afmt.as_str())
+            })
+            .unwrap_or(false);
+        if !templates_match {
+            let mut templates = serde_json::Map::new();
+            templates.insert(
+                template.name.clone(),
+                json!({ "Front": template.qfmt, "Back": template.afmt }),
+            );
+            self.call("updateModelTemplates", Some(json!({
+                "model": {
+                    "name": model,
+                    "templates": Value::Object(templates)
+                }
+            })))?;
+        }
+        let styling = self.call("modelStyling", Some(json!({ "modelName": model })))?;
+        let css_matches = styling.get("css").and_then(Value::as_str) == Some(template.css.as_str());
+        if !css_matches {
+            self.call("updateModelStyling", Some(json!({
+                "model": { "name": model, "css": template.css }
+            })))?;
+        }
+        let fields = self.model_field_names(model)?;
+        if let Ok(mut g) = self.synced.lock() {
+            *g = Some(SyncedModel { model: model.to_string(), style: style.clone(), fields: fields.clone() });
+        }
+        Ok(fields)
     }
 
     pub fn can_add_notes(&self, notes: &[Note]) -> Result<Vec<bool>> {
@@ -185,25 +276,48 @@ impl Client {
 
     pub fn sync(&self) -> Result<()> { self.call("sync", None).map(|_| ()) }
 
-    /// High-level helper: ensure deck/model exist, optionally attach audio and
-    /// add the note. Returns the note id.
+    /// High-level helper: ensure deck/model exist, sync the card style,
+    /// optionally attach audio and add the note. Returns the note id.
+    #[allow(clippy::too_many_arguments)]
     pub fn add_easydict_note(
         &self,
+        deck: &str,
+        model: &str,
         fields: BTreeMap<String, String>,
-        tags: &[String],
+        tags: &str,
         audio: Option<(&str, &[u8])>,
+        style: &AnkiStyle,
     ) -> Result<u64> {
-        self.ensure_model(NOTE_TYPE_NAME)?;
-        if !self.deck_names()?.iter().any(|d| d == "EasyDict") {
-            self.create_deck("EasyDict")?;
+        let deck = if deck.trim().is_empty() { NOTE_TYPE_NAME } else { deck.trim() };
+        let model = if model.trim().is_empty() { NOTE_TYPE_NAME } else { model.trim() };
+        self.ensure_model_with_style(model, style)?;
+        if !self.deck_names()?.iter().any(|d| d == deck) {
+            self.create_deck(deck)?;
         }
-        let mut note = Note::new("EasyDict", NOTE_TYPE_NAME, fields);
-        if !tags.is_empty() { note.tags = tags.to_vec(); }
+        let tag_list: Vec<String> = tags
+            .split([' ', ','])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        let mut note = Note::new(deck, model, fields);
+        if !tag_list.is_empty() {
+            note.tags = tag_list;
+        }
         if let Some((filename, bytes)) = audio {
             let sound = self.store_media_file(filename, bytes)?;
             note.fields.insert("Audio".into(), sound);
         }
-        self.add_note(&note)
+        match self.add_note(&note) {
+            Ok(id) => Ok(id),
+            Err(e) => {
+                let msg = e.to_string().to_lowercase();
+                if msg.contains("model") || msg.contains("模型") {
+                    self.invalidate_synced_model();
+                }
+                Err(e)
+            }
+        }
     }
 }
 

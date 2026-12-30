@@ -10,7 +10,7 @@ mod paint;
 mod platform;
 mod renderer;
 
-pub use bridge::subscribe_urls;
+pub use bridge::{set_wake_hook, subscribe_selections, subscribe_sounds, subscribe_urls};
 pub use platform::{ResourceBacking, set_resource_backing};
 pub use renderer::{UlConfig, UlHost};
 

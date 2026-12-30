@@ -20,7 +20,7 @@ fn install_and_tokenize() {
     let root = root();
     let proxy = Some("http://127.0.0.1:7893");
     if installed(&root).is_none() {
-        let version = latest_version(proxy).expect("latest version");
+        let version = latest_version(Source::Official, proxy).expect("latest version");
         println!("latest V1 version: {version}");
         let path = install(&root, DictType::Small, &version, Source::Official, proxy)
             .expect("install dictionary");

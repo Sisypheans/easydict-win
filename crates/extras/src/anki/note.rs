@@ -55,11 +55,15 @@ pub fn build_multi(
 
     for (index, result) in results.iter().enumerate() {
         let raw_html = result.entries.join("<hr>");
+        let entry = super::extract::extract(&raw_html);
         if head_word.is_empty() {
-            head_word = extract_word(&raw_html).unwrap_or_default();
+            head_word = entry.as_ref().map(|e| e.word.clone()).unwrap_or_default();
         }
         if phonetic.is_empty() {
-            phonetic = extract_phonetic(&raw_html).or_else(|| phonetic_of(&raw_html)).unwrap_or_default();
+            phonetic = entry.as_ref().map(|e| e.phonetic.clone())
+                .filter(|s| !s.is_empty())
+                .or_else(|| phonetic_of(&raw_html))
+                .unwrap_or_default();
         }
         let cleaned = clean_raw(&raw_html);
         if cleaned.trim().is_empty() { continue; }
@@ -177,37 +181,97 @@ fn collect_style(
     if css.is_empty() { String::new() } else { scope_css(&css, root) }
 }
 
-/// Prefix each selector with the dictionary root, leaving at-rules alone.
+/// Port of Android `CssScope.kt`: scope dictionary CSS under `root`, keep
+/// nested at-rules (`@media`, `@supports`, `@document`, `@layer`,
+/// `@container`), handle comments and map `html/body/:root` to the root.
 fn scope_css(css: &str, root: &str) -> String {
-    let mut out = String::new();
-    for block in css.split('}') {
-        let block = block.trim();
-        if block.is_empty() { continue; }
-        let (selectors, body) = match block.split_once('{') {
-            Some(v) => v,
-            None => continue,
-        };
-        if selectors.trim_start().starts_with('@') { continue; }
-        let scoped: Vec<String> = selectors.split(',').map(|s| {
-            let s = s.trim();
-            if s.is_empty() || s.starts_with(':') { format!("{root}{s}") } else { format!("{root} {s}") }
-        }).collect();
-        out.push_str(&scoped.join(", "));
-        out.push_str(" {");
-        out.push_str(body);
-        out.push_str("}\n");
+    fn strip_comments(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        let mut rest = input;
+        while let Some(start) = rest.find("/*") {
+            out.push_str(&rest[..start]);
+            match rest[start + 2..].find("*/") {
+                Some(end) => rest = &rest[start + 2 + end + 2..],
+                None => { rest = ""; break; }
+            }
+        }
+        out.push_str(rest);
+        out
     }
-    out
-}
-
-fn extract_word(html: &str) -> Option<String> {
-    let r = regexes();
-    r.headword.captures(html).map(|c| c[1].trim().to_string()).filter(|s| !s.is_empty())
-}
-
-fn extract_phonetic(html: &str) -> Option<String> {
-    let r = regexes();
-    r.phonetic_class.captures(html).map(|c| html_to_text(&c[1])).filter(|s| !s.is_empty())
+    fn match_brace(css: &str, open: usize) -> Option<usize> {
+        let bytes = css.as_bytes();
+        let mut depth = 0i32;
+        for (i, b) in bytes.iter().enumerate().skip(open) {
+            match *b {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 { return Some(i); }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    fn selector(prelude: &str, root: &str) -> String {
+        prelude.split(',').map(|part| {
+            let sel = part.trim();
+            if sel.is_empty() || sel.starts_with(root) {
+                sel.to_string()
+            } else if matches!(sel.to_ascii_lowercase().as_str(), "html" | "body" | ":root") {
+                root.to_string()
+            } else {
+                let first = sel.split_whitespace().next().unwrap_or(sel);
+                if matches!(first.to_ascii_lowercase().as_str(), "html" | "body" | ":root") {
+                    format!("{}{}", root, &sel[first.len()..])
+                } else {
+                    format!("{} {}", root, sel)
+                }
+            }
+        }).collect::<Vec<_>>().join(",")
+    }
+    fn scope(css: &str, root: &str) -> String {
+        let mut out = String::new();
+        let mut index = 0usize;
+        while index < css.len() {
+            let Some(rel_brace) = css[index..].find('{') else {
+                out.push_str(&css[index..]);
+                break;
+            };
+            let brace = index + rel_brace;
+            let Some(end) = match_brace(css, brace) else {
+                out.push_str(&css[index..]);
+                break;
+            };
+            let prelude = css[index..brace].trim();
+            let body = &css[brace + 1..end];
+            let nested = ["@media", "@supports", "@document", "@layer", "@container"]
+                .iter().any(|p| prelude.to_ascii_lowercase().starts_with(p));
+            if nested {
+                out.push_str(prelude);
+                out.push('{');
+                out.push_str(&scope(body, root));
+                out.push('}');
+            } else if prelude.starts_with('@') {
+                out.push_str(prelude);
+                out.push('{');
+                out.push_str(body);
+                out.push('}');
+            } else if prelude.is_empty() {
+                out.push('{');
+                out.push_str(body);
+                out.push('}');
+            } else {
+                out.push_str(&selector(prelude, root));
+                out.push('{');
+                out.push_str(body);
+                out.push('}');
+            }
+            index = end + 1;
+        }
+        out
+    }
+    scope(&strip_comments(css), root).trim().to_string()
 }
 
 /// First slash/bracket fragment containing IPA characters.
@@ -244,7 +308,7 @@ const IPA_CHARS: &str = "ːˈˌəɜɔæʌθðʃʒŋɡɪʊ";
 
 struct Regexes {
     script: Regex, style: Regex, link: Regex, link_tag: Regex, img: Regex,
-    href_attr: Regex, headword: Regex, phonetic_class: Regex,
+    href_attr: Regex,
     slash: Regex, bracket: Regex, tag: Regex,
 }
 
@@ -257,8 +321,6 @@ fn regexes() -> &'static Regexes {
         link_tag: Regex::new(r"(?i)<link\b[^>]*>").unwrap(),
         img: Regex::new(r"(?i)<img\b[^>]*>").unwrap(),
         href_attr: Regex::new(r#"(?i)href\s*=\s*["']([^"']+)["']"#).unwrap(),
-        headword: Regex::new(r#"(?is)<\s*(?:span|div|h[1-6]|b|strong)\s+[^>]*class\s*=\s*["'][^"']*(?:headword|hw|word)[^"']*["'][^>]*>(.*?)</"#).unwrap(),
-        phonetic_class: Regex::new(r#"(?is)<\s*(?:span|div)\s+[^>]*class\s*=\s*["'][^"']*(?:phonetic|pron|ipa)[^"']*["'][^>]*>(.*?)</"#).unwrap(),
         slash: Regex::new(r"/([^/\n]{1,40})/").unwrap(),
         bracket: Regex::new(r"\[([^\]\n]{1,40})\]").unwrap(),
         tag: Regex::new(r"(?s)<[^>]+>").unwrap(),

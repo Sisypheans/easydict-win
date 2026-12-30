@@ -16,11 +16,15 @@ mod synthesizer;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SPEAK_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 pub use audio::{SoundPlayer, play_bytes, stop};
 pub use cache::AudioCache;
 pub use gec::{filetime_ticks, generate_token};
 pub use lang::{LANGUAGES, LanguageOption, base, candidates, option, resolve, sample, voice};
+pub use local::{LocalTts, LocalVoice};
 pub use synthesizer::{Audio, BaiduCredentials, Engine, Synthesizer};
 
 #[derive(Debug, Clone)]
@@ -40,6 +44,8 @@ pub struct TtsSettings {
     pub cache_root: PathBuf,
     pub volume: f32,
     pub baidu: BaiduCredentials,
+    /// Selected Windows SAPI voice name; empty means system default.
+    pub local_engine: String,
 }
 
 impl Default for TtsSettings {
@@ -55,6 +61,7 @@ impl Default for TtsSettings {
             cache_root: std::env::temp_dir().join("easydict"),
             volume: 1.0,
             baidu: BaiduCredentials::default(),
+            local_engine: String::new(),
         }
     }
 }
@@ -91,7 +98,13 @@ pub struct Pronouncer {
 impl Pronouncer {
     pub fn new(settings: TtsSettings) -> Self {
         let cache = AudioCache::new(&settings.cache_root);
-        let synthesizer = Synthesizer::new(&cache, settings.proxy.as_deref(), settings.baidu.clone());
+        cache.prune();
+        let synthesizer = Synthesizer::new(
+            &cache,
+            settings.proxy.as_deref(),
+            settings.baidu.clone(),
+            settings.local_engine.clone(),
+        );
         Self { settings, cache, synthesizer }
     }
 
@@ -108,11 +121,21 @@ impl Pronouncer {
 
     /// Try each enabled engine in order; the first successful synthesis plays.
     pub fn speak_text(&self, text: &str, dict_title: Option<&str>) -> SpeakOutcome {
+        // Dictionary headwords can carry reading/annotation suffixes after a
+        // symbol, e.g. `憧れる【あこがれる◎】`. Android's query word usually
+        // stays the bare headword; on Windows the dictionary key can include
+        // the annotation, so never send the symbol or anything after it to TTS.
+        let text = speech_text(text);
+        if text.is_empty() { return SpeakOutcome::Skipped; }
         let candidates = self.candidates(text, dict_title);
         if candidates.is_empty() { return SpeakOutcome::NoLanguage; }
+        let generation = SPEAK_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
         for (engine, tag) in &candidates {
             match self.synthesize_with(engine, text, tag) {
                 Ok(audio) => {
+                    if SPEAK_GENERATION.load(Ordering::SeqCst) != generation {
+                        return SpeakOutcome::Skipped;
+                    }
                     play_bytes(&audio.bytes, self.settings.volume);
                     return SpeakOutcome::Played { engine: *engine };
                 }
@@ -125,8 +148,12 @@ impl Pronouncer {
     /// Preview button: use exactly the engine/language of the settings card.
     pub fn speak_tag(&self, text: &str, tag: &str, engine: Engine) -> SpeakOutcome {
         if text.is_empty() { return SpeakOutcome::Skipped; }
+        let generation = SPEAK_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
         match self.synthesize_with(&engine, text, tag) {
             Ok(audio) => {
+                if SPEAK_GENERATION.load(Ordering::SeqCst) != generation {
+                    return SpeakOutcome::Skipped;
+                }
                 play_bytes(&audio.bytes, self.settings.volume);
                 SpeakOutcome::Played { engine }
             }
@@ -149,8 +176,8 @@ impl Pronouncer {
     }
 
     pub fn stop(&self) {
+        SPEAK_GENERATION.fetch_add(1, Ordering::SeqCst);
         stop();
-        self.cache.prune();
     }
 
     pub fn clear_cache(&self) -> u64 { self.cache.clear() }
@@ -162,11 +189,41 @@ impl Pronouncer {
     }
 
     fn synthesize_with(&self, engine: &Engine, text: &str, tag: &str) -> crate::Result<Audio> {
-        self.cache.prune();
         self.synthesizer.synthesize(
             *engine, text, tag, self.settings.rate_for(*engine, tag), self.settings.pitch_for(*engine, tag),
         )
     }
+}
+
+fn is_combining_mark(ch: char) -> bool {
+    matches!(ch as u32, 0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0x3099..=0x309A | 0xFE20..=0xFE2F)
+}
+
+/// Speak only the text before the first symbol-like character. Letters, digits,
+/// whitespace and combining marks are kept; apostrophes/hyphens inside a word
+/// (`don't`, `well-known`) are kept as normal English spelling. Every other
+/// symbol (【】（）[]／◎ etc.) ends the spoken headword, dropping it and
+/// everything after it.
+fn speech_text(text: &str) -> &str {
+    let mut end = text.len();
+    let mut iter = text.char_indices().peekable();
+    while let Some((i, ch)) = iter.next() {
+        let keep = if ch.is_alphanumeric() || ch.is_whitespace() || is_combining_mark(ch) {
+            true
+        } else if ch == '\'' || ch == '’' || ch == '-' {
+            let prev = text[..i].chars().next_back();
+            let next = iter.peek().map(|&(_, c)| c);
+            matches!(prev, Some(p) if p.is_alphanumeric())
+                && matches!(next, Some(n) if n.is_alphanumeric())
+        } else {
+            false
+        };
+        if !keep {
+            end = i;
+            break;
+        }
+    }
+    text[..end].trim()
 }
 
 #[cfg(test)]
@@ -212,5 +269,15 @@ mod tests {
         let pronouncer = Pronouncer::new(settings);
         let long = "this is a rather long sentence that should never be auto spoken at all";
         assert_eq!(pronouncer.auto_speak(long, None), SpeakOutcome::Skipped);
+    }
+
+    #[test]
+    fn speech_text_stops_at_first_symbol() {
+        assert_eq!(speech_text("憧れる【あこがれる◎】"), "憧れる");
+        assert_eq!(speech_text("hello◎world"), "hello");
+        assert_eq!(speech_text("hello/world"), "hello");
+        assert_eq!(speech_text("don't stop"), "don't stop");
+        assert_eq!(speech_text("well-known"), "well-known");
+        assert_eq!(speech_text("【あこがれる】"), "");
     }
 }

@@ -54,16 +54,7 @@ impl EdgeTts {
     fn stream_audio(&self, text: &str, name: &str, rate: f32, pitch: f32) -> Result<Vec<u8>> {
         let timeout = Duration::from_millis((8_000 + text.len() as u64 * 60).min(45_000));
         let stream = open_stream(self.proxy.as_deref(), timeout)?;
-        let mut root_store = rustls::RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let config = Arc::new(
-            rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|e| Error::Tts(format!("TLS protocol versions: {e}")))?
-                .with_root_certificates(root_store)
-                .with_no_client_auth(),
-        );
+        let config = tls_config()?;
         let domain = rustls::pki_types::ServerName::try_from(HOST)
             .map_err(|e| Error::Tts(format!("invalid server name: {e}")))?
             .to_owned();
@@ -90,12 +81,13 @@ impl EdgeTts {
         socket.flush().map_err(|e| Error::Tts(format!("flush: {e}")))?;
 
         let mut audio = Vec::new();
+        let mut ended = false;
         loop {
             let message = match socket.read() {
                 Ok(message) => message,
                 Err(e) => {
-                    tracing::debug!(%e, "Edge TTS socket ended");
-                    break;
+                    tracing::debug!(%e, "Edge TTS socket ended early");
+                    return Err(Error::Tts(format!("Edge TTS stream interrupted: {e}")));
                 }
             };
             match message {
@@ -103,15 +95,39 @@ impl EdgeTts {
                     if let Some(bytes) = parse_audio(&raw) { audio.extend_from_slice(bytes); }
                 }
                 Message::Text(text) => {
-                    if text.to_ascii_lowercase().contains("path:turn.end") { break; }
+                    if text.to_ascii_lowercase().contains("path:turn.end") {
+                        ended = true;
+                        break;
+                    }
                 }
                 Message::Close(_) => break,
                 _ => {}
             }
         }
         let _ = socket.close(None);
+        if !ended {
+            return Err(Error::Tts("Edge TTS ended before turn.end".into()));
+        }
         Ok(audio)
     }
+}
+
+fn tls_config() -> Result<Arc<rustls::ClientConfig>> {
+    use std::sync::OnceLock;
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    if let Some(cfg) = CONFIG.get() { return Ok(Arc::clone(cfg)); }
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let cfg = Arc::new(
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| Error::Tts(format!("TLS protocol versions: {e}")))?
+            .with_root_certificates(root_store)
+            .with_no_client_auth(),
+    );
+    let _ = CONFIG.set(Arc::clone(&cfg));
+    Ok(cfg)
 }
 
 /// Open the TCP stream, tunnelling through an HTTP proxy when configured.

@@ -57,6 +57,40 @@ impl Theme {
         }
     }
 
+    }
+
+pub fn system_uses_dark() -> bool {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+        .encode_utf16().chain(std::iter::once(0)).collect();
+    let value: Vec<u16> = "AppsUseLightTheme"
+        .encode_utf16().chain(std::iter::once(0)).collect();
+    let mut data: u32 = 1;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            &mut data as *mut u32 as *mut std::ffi::c_void,
+            &mut size,
+        )
+    };
+    rc == 0 && data == 0
+}
+
+impl Theme {
+    /// Resolve the persisted Android-style mode (`system`/`light`/`dark`).
+    pub fn from_mode(mode: &str) -> Self {
+        match mode.trim().to_ascii_lowercase().as_str() {
+            "light" => Theme::Light,
+            "dark" => Theme::Dark,
+            _ => if system_uses_dark() { Theme::Dark } else { Theme::Light },
+        }
+    }
+
     pub fn is_dark(self) -> bool {
         matches!(self, Theme::Dark)
     }

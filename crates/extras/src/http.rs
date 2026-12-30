@@ -6,28 +6,49 @@
 //! error so callers can read the error body, matching the Android client's
 //! `errorStream` handling.
 
+use std::collections::HashMap;
 use std::io::Read;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::Value;
 
 use crate::{Error, Result};
 
+type AgentKey = (Option<String>, u64, u64);
+
+/// Share ureq agents per (proxy, timeouts) so TCP/TLS connections are reused
+/// across requests instead of performing a fresh handshake every call.
 pub(crate) fn agent(
     proxy: Option<&str>,
     connect_timeout: Duration,
     read_timeout: Duration,
-) -> Result<ureq::Agent> {
+) -> Result<Arc<ureq::Agent>> {
+    static AGENTS: OnceLock<Mutex<HashMap<AgentKey, Arc<ureq::Agent>>>> = OnceLock::new();
+    let proxy_key = proxy.map(str::trim).filter(|p| !p.is_empty()).map(str::to_string);
+    let key = (
+        proxy_key.clone(),
+        connect_timeout.as_millis() as u64,
+        read_timeout.as_millis() as u64,
+    );
+    let cache = AGENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some(agent) = map.get(&key) { return Ok(Arc::clone(agent)); }
+    }
     let mut builder = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_connect(Some(connect_timeout))
         .timeout_recv_response(Some(read_timeout))
         .timeout_recv_body(Some(read_timeout));
-    if let Some(p) = proxy.map(str::trim).filter(|p| !p.is_empty()) {
+    if let Some(p) = proxy_key.as_deref() {
         let proxy = ureq::Proxy::new(p).map_err(|e| Error::Http(e.to_string()))?;
         builder = builder.proxy(Some(proxy));
     }
-    Ok(builder.build().new_agent())
+    let agent = Arc::new(builder.build().new_agent());
+    if let Ok(mut map) = cache.lock() {
+        map.insert(key, Arc::clone(&agent));
+    }
+    Ok(agent)
 }
 
 pub(crate) fn read_body(resp: &mut ureq::http::Response<ureq::Body>) -> Result<Vec<u8>> {

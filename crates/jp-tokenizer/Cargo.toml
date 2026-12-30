@@ -11,3 +11,5 @@ ureq.workspace = true
 zip.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+regex.workspace = true
+windows-sys.workspace = true

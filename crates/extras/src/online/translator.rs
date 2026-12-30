@@ -80,9 +80,19 @@ impl Translator {
 
     /// First enabled engine from the store; no engine enabled is an error.
     pub fn translate_first(&self, store: &EngineStore, text: &str, locale: &str) -> Result<String> {
+        self.translate_first_named(store, text, locale).map(|(text, _)| text)
+    }
+
+    /// Same as `translate_first` but also returns the engine display name,
+    /// matching Android EntryActivity.showOnlineResult which renders the
+    /// translation inside a dictionary-style section titled `engine.name`.
+    pub fn translate_first_named(
+        &self, store: &EngineStore, text: &str, locale: &str,
+    ) -> Result<(String, String)> {
         let engine = store.first_enabled()
             .ok_or_else(|| Error::Online("no online translation engine is enabled".into()))?;
-        self.translate(engine, text, locale)
+        let body = self.translate(engine, text, locale)?;
+        Ok((body, engine.name.clone()))
     }
 }
 

@@ -36,9 +36,41 @@ pub fn encode_path(s: &str) -> String {
     out
 }
 
+/// Decode `%XX` UTF-8 escapes back into text (Android `Uri.decode`).
+/// Invalid escapes are kept verbatim.
+pub fn decode_path(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Resolve a raw dictionary resource reference to something our host can
 /// serve. Returns `None` for links that must not be rewritten.
 pub fn resolve_resource(raw: &str) -> Option<String> {
+    resolve_resource_scoped(raw, None)
+}
+
+fn resolve_resource_scoped(raw: &str, dict_id: Option<u32>) -> Option<String> {
     let value = raw.trim();
     if value.is_empty() { return None; }
     let lower = value.to_ascii_lowercase();
@@ -55,7 +87,39 @@ pub fn resolve_resource(raw: &str) -> Option<String> {
         value.trim_start_matches(['/', '\\']).to_string()
     };
     if path.is_empty() { return None; }
-    Some(format!("{RES_PREFIX}{}", encode_path(&path.replace('\\', "/"))))
+    let encoded = encode_path(&path.replace('\\', "/"));
+    match dict_id {
+        Some(id) => Some(format!("{RES_PREFIX}{id}/{encoded}")),
+        None => Some(format!("{RES_PREFIX}{encoded}")),
+    }
+}
+
+pub(crate) fn resolve_resource_scoped_for(raw: &str, dict_id: u32) -> Option<String> {
+    resolve_resource_scoped(raw, Some(dict_id))
+}
+
+/// Rewrite resource URLs scoped to one dictionary (`file:///res/<dict_id>/...`)
+/// so two dictionaries with identically named MDD assets cannot shadow each other.
+pub fn rewrite_resources_scoped(text: &str, dict_id: u32) -> String {
+    let (_, _, _, attr, css_url) = regexes();
+    let with_attrs = attr.replace_all(text, |c: &Captures| {
+        let name = &c[1];
+        let quoted = &c[2];
+        let quote = quoted.chars().next().unwrap_or('"');
+        let value = &quoted[1..quoted.len() - 1];
+        match resolve_resource_scoped(value, Some(dict_id)) {
+            Some(url) => format!("{name}={quote}{url}{quote}"),
+            None => c[0].to_string(),
+        }
+    });
+    css_url.replace_all(&with_attrs, |c: &Captures| {
+        let quote = &c[1];
+        let value = &c[2];
+        match resolve_resource_scoped(value, Some(dict_id)) {
+            Some(url) => format!("url({quote}{url}{quote})"),
+            None => c[0].to_string(),
+        }
+    }).into_owned()
 }
 
 /// Rewrite `src`/`href`/`poster` attributes and CSS `url(...)`.
@@ -104,12 +168,20 @@ mod tests {
         assert_eq!(resolve_resource("file:///css/x.css"), Some("file:///res/css/x.css".into()));
         assert_eq!(resolve_resource("https://a/b.png"), None);
         assert_eq!(resolve_resource("entry://word"), None);
+        assert_eq!(resolve_resource("sound://hwd/hello.mp3"), None);
     }
     #[test]
     fn rewrites_attributes_and_css() {
         let out = rewrite_resources(r#"<img src="\img\a.png"><div style="background:url('img/b.png')"></div>"#);
         assert!(out.contains("file:///res/img/a.png"));
         assert!(out.contains("url('file:///res/img/b.png')"));
+    }
+    #[test]
+    fn decodes_percent_escapes() {
+        assert_eq!(decode_path("idle%20away"), "idle away");
+        assert_eq!(decode_path("%E6%97%A5%E6%9C%AC%E8%AA%9E"), "日本語");
+        assert_eq!(decode_path("100%"), "100%");
+        assert_eq!(decode_path("a%zzb"), "a%zzb");
     }
     #[test]
     fn attribute_extraction() {

@@ -7,17 +7,22 @@
 
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, EndPaint, HDC, InvalidateRect, PAINTSTRUCT, ScreenToClient,
+    BeginPaint, ClientToScreen, CreatePen, CreateRoundRectRgn, DeleteObject, EndPaint, GetStockObject,
+    HBRUSH, HDC, HOLLOW_BRUSH, InvalidateRect, PAINTSTRUCT, RoundRect, ScreenToClient, SelectObject,
+    SetBkColor, SetTextColor, SetWindowRgn,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -30,6 +35,116 @@ const TPM_WORKAREA: u32 = 0x0001_0000;
 const POPUP_CLASS: &str = "EasyDictWinPopup";
 const HOST_CLASS: &str = "EasyDictWinHost";
 
+/// Bring the main window to the foreground reliably when invoked from a
+/// global hotkey or the tray while another app owns the foreground.
+///
+/// `SetForegroundWindow` alone is rejected by the Windows foreground lock for
+/// a background process. Two established Win32 patterns are combined:
+/// attaching to the foreground thread's input queue for the activation call,
+/// and a temporary topmost -> not-topmost Z-order pulse. The window is NOT
+/// left topmost, so settings dialogs and message boxes can appear above it.
+pub(crate) unsafe fn activate_foreground(hwnd: HWND, stay_topmost: bool) {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let current_tid = GetCurrentThreadId();
+        let fg_tid = if fg.is_null() { 0 } else { GetWindowThreadProcessId(fg, ptr::null_mut()) };
+        let attached = fg_tid != 0 && fg_tid != current_tid && AttachThreadInput(current_tid, fg_tid, 1) != 0;
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let final_z = if stay_topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        SetWindowPos(hwnd, final_z, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        ShowWindow(hwnd, SW_SHOW);
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+        if attached {
+            AttachThreadInput(current_tid, fg_tid, 0);
+        }
+        SetFocus(hwnd);
+    }
+}
+pub(crate) const WM_APP_SET_FROM_APP: u32 = 0x8000 + 13;
+pub(crate) const WM_APP_SHOW_MAIN: u32 = 0x8000 + 14;
+pub(crate) const WM_APP_WAKE: u32 = 0x8000 + 17;
+/// Wake the message loop only to recompute its next wait deadline; unlike
+/// WM_APP_WAKE this does not request an immediate `Tick`.
+pub(crate) const WM_APP_RESCHEDULE: u32 = 0x8000 + 18;
+pub(crate) const WM_APP_SET_FAVORITE: u32 = 0x8000 + 11;
+pub(crate) const WM_APP_SET_THEME: u32 = 0x8000 + 15;
+pub(crate) static SHELL_HOST: OnceLock<isize> = OnceLock::new();
+
+/// Queue a top-bar favorite-state update. Posting (instead of mutating
+/// `ShellState`) avoids aliasing the `&mut ShellState` that is borrowed while
+/// an `EventSink` callback runs.
+pub fn post_favorite_indicator(favorite: bool) {
+    if let Some(host) = SHELL_HOST.get() {
+        unsafe { PostMessageW(*host as HWND, WM_APP_SET_FAVORITE, favorite as usize, 0) };
+    }
+}
+
+/// Queue the persistent main lookup window to be shown (used after OCR
+/// recognition finishes, since the app sink cannot borrow `Shell` directly).
+pub fn show_main() {
+    if let Some(host) = SHELL_HOST.get() {
+        unsafe { PostMessageW(*host as HWND, WM_APP_SHOW_MAIN, 0, 0) };
+    }
+}
+
+/// Queue a top-bar/chrome theme update without borrowing `ShellState`.
+pub fn post_theme(theme: Theme) {
+    if let Some(host) = SHELL_HOST.get() {
+        unsafe { PostMessageW(*host as HWND, WM_APP_SET_THEME, theme.is_dark() as usize, 0) };
+    }
+}
+
+fn invalidate_topbar_of(st: &ShellState) {
+    let mut cr: RECT = unsafe { std::mem::zeroed() };
+    if unsafe { GetClientRect(st.popup, &mut cr) } == 0 { return; }
+    // Must match the real bar height exactly. Using a taller constant (46 DIP)
+    // extended the update rect past the bar, so WM_PAINT classified a hover
+    // repaint as `viewport = true` and repainted the sidebar/content too,
+    // which was visible as flicker as the cursor crossed top-bar buttons.
+    let bar = crate::topbar::bar_height(st.dpi);
+    let rect = RECT { left: 0, top: 0, right: cr.right, bottom: bar };
+    unsafe { InvalidateRect(st.popup, &rect, 0) };
+}
+
+/// Invalidate only the rectangle of one top-bar button. Hover transitions
+/// usually touch two buttons; repainting only those small rects (instead of
+/// the whole bar) keeps the hover feedback immediate and avoids any visible
+/// full-row flash while the cursor crosses the action cluster.
+fn invalidate_topbar_action(st: &ShellState, action: crate::topbar::BarAction) {
+    let mut cr: RECT = unsafe { std::mem::zeroed() };
+    if unsafe { GetClientRect(st.popup, &mut cr) } == 0 { return; }
+    let rect = crate::topbar::button_rect(action, cr.right - cr.left, st.dpi, st.main_mode);
+    let pad = 1;
+    let r = RECT {
+        left: rect.0 - pad,
+        top: rect.1 - pad,
+        right: rect.2 + pad,
+        bottom: (rect.3 + pad).min(crate::topbar::bar_height(st.dpi)),
+    };
+    unsafe { InvalidateRect(st.popup, &r, 0) };
+}
+
+/// Update the iced-style hover highlight only when the hovered button changes;
+/// moving inside the same target must not repaint the top bar.
+fn update_topbar_hover(st: &mut ShellState, x: i32, y: i32) {
+    let mut cr: RECT = unsafe { std::mem::zeroed() };
+    if unsafe { GetClientRect(st.popup, &mut cr) } == 0 { return; }
+    let hovered = crate::topbar::action_at(x, y, cr.right - cr.left, st.dpi, st.main_mode);
+    if st.hovered_action != hovered {
+        let old = st.hovered_action;
+        st.hovered_action = hovered;
+        if let Some(a) = old { invalidate_topbar_action(st, a); }
+        if let Some(a) = hovered { invalidate_topbar_action(st, a); }
+    }
+}
+
+fn clear_topbar_hover(st: &mut ShellState) {
+    if let Some(old) = st.hovered_action.take() {
+        invalidate_topbar_action(st, old);
+    }
+}
+
 /// Everything the window procedure needs, owned by the host window.
 pub(crate) struct ShellState {
     pub(crate) sink: Box<dyn EventSink>,
@@ -41,6 +156,8 @@ pub(crate) struct ShellState {
     pub(crate) pinned: bool,
     /// `TME_LEAVE` is a one-shot request, so track whether it is armed.
     pub(crate) mouse_tracking: bool,
+    /// Top-bar button currently under the cursor (iced `Status::Hovered`).
+    pub(crate) hovered_action: Option<crate::topbar::BarAction>,
     /// True once the pointer has entered the popup after it was shown
     /// (GoldenDict-ng's `mouseEnteredOnce`).
     pub(crate) pointer_entered: bool,
@@ -49,8 +166,108 @@ pub(crate) struct ShellState {
     pub(crate) hide_deadline: Option<Instant>,
     pub(crate) previous_foreground: HWND,
     pub(crate) popup_size: (i32, i32),
+    /// Encoded quick-popup size while the window is temporarily in main mode.
+    pub(crate) quick_size: (i32, i32),
+    /// Main lookup window size (client pixels).
+    pub(crate) main_size: (i32, i32),
+    /// True while the shared window is styled/behaving as the normal main
+    /// lookup window (no auto-hide, taskbar button, own foreground window).
+    pub(crate) main_mode: bool,
+    pub(crate) favorite: bool,
     pub(crate) dpi: u32,
     pub(crate) theme: Theme,
+    /// True from WM_ENTERSIZEMOVE through WM_EXITSIZEMOVE; auto-hide is
+    /// suspended during the native resize/move modal loop (iced/winit likewise
+    /// never hides a window because the pointer is on a sizing border).
+    pub(crate) in_size_move: bool,
+    pub(crate) edit_brush: HBRUSH,
+    pub(crate) edit_brush_color: u32,
+}
+
+/// Fixed main-window sidebar width from design C (328 DIP).
+const MAIN_SIDEBAR_DIP: i32 = 328;
+
+pub fn topbar_height_px(dpi: u32) -> i32 {
+    crate::topbar::bar_height(dpi)
+}
+
+/// The sidebar no longer supports resizing; its width is fixed to the design
+/// spec so the sidebar/content proportion always matches design C.
+pub fn sidebar_width_px(_dip: u32, dpi: u32) -> i32 {
+    crate::dpi::scale_size((MAIN_SIDEBAR_DIP, 0), dpi).0.max(0)
+}
+
+/// The design divider is a 1 px hairline painted inside the sidebar edge, so
+/// the content pane starts directly at `sidebar_width_px`.
+pub fn splitter_width_px(_dpi: u32) -> i32 {
+    0
+}
+
+/// Scale a logical pixel value on the given DPI.
+pub fn scale_dip(dip: i32, dpi: u32) -> i32 {
+    crate::dpi::scale_size((dip, dip), dpi).0
+}
+
+/// Search box bounds inside the main-window sidebar (above History/Favorites).
+pub fn main_search_rect(sidebar_dip: u32, dpi: u32) -> (i32, i32, i32, i32) {
+    let bar = crate::topbar::bar_height(dpi);
+    let sidebar = sidebar_width_px(sidebar_dip, dpi);
+    let height = crate::dpi::scale_size((54, 54), dpi).1;
+    // Design C: full-width white search strip directly under the top bar.
+    (0, bar, sidebar.max(40), bar + height)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextMenuAction {
+    Copy,
+    Lookup,
+}
+
+/// Show the native right-click menu for selected result-page text. Items are
+/// disabled when the selection is empty, matching standard text controls.
+pub fn show_text_context_menu(owner: HWND, selection: &str) -> Option<TextMenuAction> {
+    let enabled = !selection.trim().is_empty();
+    let labels = crate::strings();
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() { return None; }
+        let copy_label = wide(labels.menu_copy);
+        let lookup_label = wide(labels.menu_lookup);
+        let flags = MF_STRING | if enabled { 0 } else { MF_GRAYED };
+        AppendMenuW(menu, flags, 1, copy_label.as_ptr());
+        AppendMenuW(menu, flags, 2, lookup_label.as_ptr());
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(owner);
+        let cmd = TrackPopupMenuEx(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+            pt.x,
+            pt.y,
+            owner,
+            ptr::null(),
+        );
+        PostMessageW(owner, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+        match cmd {
+            1 => Some(TextMenuAction::Copy),
+            2 => Some(TextMenuAction::Lookup),
+            _ => None,
+        }
+    }
+}
+
+/// Lazily create the cached Edit background brush for the current theme.
+fn ensure_edit_brush(st: &mut ShellState) {
+    let color = st.theme.tokens().card;
+    if !st.edit_brush.is_null() && st.edit_brush_color == color { return; }
+    let brush = unsafe { windows_sys::Win32::Graphics::Gdi::CreateSolidBrush(color) };
+    if brush.is_null() { return; }
+    if !st.edit_brush.is_null() {
+        unsafe { DeleteObject(st.edit_brush as windows_sys::Win32::Graphics::Gdi::HGDIOBJ) };
+    }
+    st.edit_brush = brush;
+    st.edit_brush_color = color;
 }
 
 impl ShellState {
@@ -64,7 +281,7 @@ impl ShellState {
 /// Win32 window handles are process-wide and only used on the thread that owns
 /// the message queue (`PostMessageW` is thread-safe), so sharing the opaque
 /// pointer through a global is sound here.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct SharedHwnd(pub(crate) HWND);
 
 // SAFETY: an HWND is an opaque process-wide identifier, never dereferenced by
@@ -115,11 +332,12 @@ impl Windows {
 
         let dpi = crate::dpi::for_window(host);
         let (w, h) = crate::dpi::scale_size((920, 600), dpi);
+        let (mw, mh) = crate::dpi::scale_size((1120, 760), dpi);
         let popup_class = wide(POPUP_CLASS);
         let popup_title = wide("EasyDictWin");
         let popup = unsafe {
             CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_COMPOSITED,
                 popup_class.as_ptr(),
                 popup_title.as_ptr(),
                 // WS_THICKFRAME gives the native sizing borders and lets
@@ -128,7 +346,7 @@ impl Windows {
                 // area and HTCAPTION / HT*SIZE hit tests are ignored.
                 // WS_CLIPCHILDREN keeps top-bar painting from overwriting the
                 // native search Edit child (no white flash on repaint).
-                WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN | WS_VISIBLE,
+                WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_VISIBLE,
                 0,
                 0,
                 w,
@@ -159,13 +377,22 @@ impl Windows {
             interactive: false,
             pinned: false,
             mouse_tracking: false,
+            hovered_action: None,
             pointer_entered: false,
             hide_deadline: None,
             previous_foreground: ptr::null_mut(),
             popup_size: (w, h),
+            quick_size: (w, h),
+            main_size: (mw, mh),
+            main_mode: false,
+            favorite: false,
             dpi,
             theme: Theme::Light,
+            in_size_move: false,
+            edit_brush: ptr::null_mut(),
+            edit_brush_color: u32::MAX,
         }));
+        let _ = SHELL_HOST.set(host as isize);
         unsafe {
             SetWindowLongPtrW(host, GWLP_USERDATA, state as isize);
             SetWindowLongPtrW(popup, GWLP_USERDATA, state as isize);
@@ -180,8 +407,30 @@ impl Windows {
         unsafe { &mut *self.state }
     }
 
-    /// Show the popup near `anchor` without taking foreground focus.
+    /// Show the quick lookup popup near `anchor` without taking foreground focus.
     pub(crate) fn show_popup(&mut self, anchor: Point) {
+        if self.state().main_mode {
+            // Leaving the main window: remember its size, restore the
+            // quick popup's topmost/no-activate tool-window styles.
+            let quick;
+            {
+                let st = self.state();
+                st.main_size = st.popup_size;
+                quick = st.quick_size;
+                unsafe {
+                    let ex = GetWindowLongPtrW(st.popup, GWL_EXSTYLE) as u32;
+                    let clear = WS_EX_APPWINDOW | if st.pinned { 0 } else { WS_EX_TOPMOST };
+                    let ex = (ex & !clear) | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+                    SetWindowLongPtrW(st.popup, GWL_EXSTYLE, ex as isize);
+                }
+                st.main_mode = false;
+                st.hovered_action = None;
+            }
+            self.apply_client_size(quick.0, quick.1);
+        }
+        let main_mode = self.state().main_mode;
+        let (client_w, _client_h) = self.current_client_size();
+        crate::search_box::layout(client_w, self.state().dpi, main_mode, 0);
         if !self.state().popup_visible {
             self.state().previous_foreground = unsafe { GetForegroundWindow() };
         }
@@ -195,6 +444,14 @@ impl Windows {
             self.state().popup_size
         };
         let rect = popup_position(anchor, window_size);
+        let pinned = self.state().pinned;
+        // A background process (global hotkey hook) does not own foreground
+        // permission, so `SetWindowPos(HWND_TOP)` is ignored and the popup
+        // stays behind the foreground app (e.g. Chrome) even though it is
+        // visible. Use the established topmost -> not-topmost Z-order pulse
+        // with SWP_NOACTIVATE: it raises the popup above the foreground app
+        // without stealing focus, then drops it back into the ordinary band
+        // (unless the user pinned it) so it does not stay always-on-top.
         unsafe {
             SetWindowPos(
                 self.popup,
@@ -203,9 +460,19 @@ impl Windows {
                 rect.top,
                 rect.right - rect.left,
                 rect.bottom - rect.top,
-                SWP_NOACTIVATE | SWP_NOZORDER,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
-            ShowWindow(self.popup, SW_SHOWNOACTIVATE);
+            if !pinned {
+                SetWindowPos(
+                    self.popup,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
         }
         // SetWindowPos sends WM_SIZE synchronously; call this as a guard for
         // the case where Windows kept the size but changed the frame metrics.
@@ -218,7 +485,149 @@ impl Windows {
         state.mouse_tracking = false;
         state.pointer_entered = false;
         state.hide_deadline = None;
+        state.hovered_action = None;
         state.emit(ShellEvent::Shown { anchor });
+    }
+
+    /// Show the normal main lookup window (tray click / main hotkey).
+    /// Unlike the quick popup it takes foreground focus, gets a taskbar button
+    /// and never auto-hides when focus moves elsewhere.
+    pub(crate) fn show_main(&mut self) {
+        let was_main_mode;
+        let pinned;
+        let mut pending_main_size = None;
+        {
+            let st = self.state();
+            was_main_mode = st.main_mode;
+            pinned = st.pinned;
+            if !st.main_mode {
+                st.quick_size = st.popup_size;
+                let main = st.main_size;
+                pending_main_size = Some(main);
+                unsafe {
+                    let ex = GetWindowLongPtrW(st.popup, GWL_EXSTYLE) as u32;
+                    let ex = (ex & !(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE))
+                        | WS_EX_APPWINDOW;
+                    SetWindowLongPtrW(st.popup, GWL_EXSTYLE, ex as isize);
+                }
+                st.main_mode = true;
+                st.hovered_action = None;
+            }
+        }
+        let (width, dpi) = {
+            let st = self.state();
+            (st.popup_size.0, st.dpi)
+        };
+        crate::search_box::layout(width, dpi, true, 0);
+        if let Some(main) = pending_main_size {
+            self.apply_client_size(main.0, main.1);
+        }
+        if !was_main_mode {
+            // Center on the primary work area the first time; later shows keep
+            // whatever position/size the user left the main window at.
+            let mut wr: RECT = unsafe { std::mem::zeroed() };
+            unsafe { GetWindowRect(self.popup, &mut wr) };
+            let win_w = wr.right - wr.left;
+            let win_h = wr.bottom - wr.top;
+            let mut work: RECT = unsafe { std::mem::zeroed() };
+            unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut _ as *mut c_void, 0) };
+            let x = work.left + ((work.right - work.left - win_w) / 2).max(0);
+            let y = work.top + ((work.bottom - work.top - win_h) / 2).max(0);
+            unsafe {
+                SetWindowPos(
+                    self.popup,
+                    HWND_TOP,
+                    x,
+                    y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+            }
+        } else if unsafe { IsIconic(self.popup) } != 0 {
+            unsafe { ShowWindow(self.popup, SW_RESTORE) };
+        } else {
+            unsafe {
+                SetWindowPos(self.popup, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            }
+        }
+        unsafe { activate_foreground(self.popup, pinned) };
+        if pinned { set_topmost(self.popup, true); }
+        self.sync_client_size();
+        let st = self.state();
+        st.popup_visible = true;
+        st.interactive = true;
+        st.mouse_tracking = false;
+        st.hovered_action = None;
+        st.pointer_entered = false;
+        st.hide_deadline = None;
+        st.emit(ShellEvent::MainShown);
+        crate::search_box::focus();
+    }
+
+    fn current_client_size(&self) -> (i32, i32) {
+        let mut cr: RECT = unsafe { std::mem::zeroed() };
+        if unsafe { GetClientRect(self.popup, &mut cr) } == 0 { return (920, 600); }
+        (cr.right - cr.left, cr.bottom - cr.top)
+    }
+
+    /// Main hotkey toggle: hide when the main window is already foreground,
+    /// restore when minimized, otherwise show/raise it (PowerToys Run style).
+    pub(crate) fn toggle_main(&mut self) {
+        let (visible, main_mode, popup) = {
+            let st = self.state();
+            (st.popup_visible, st.main_mode, st.popup)
+        };
+        if visible && main_mode {
+            if unsafe { IsIconic(popup) } != 0 {
+                self.show_main();
+                return;
+            }
+            if unsafe { GetForegroundWindow() } == popup {
+                self.hide_popup();
+                return;
+            }
+        }
+        self.show_main();
+    }
+
+    /// Apply a client size without moving the window.
+    pub(crate) fn apply_client_size(&mut self, width: i32, height: i32) {
+        if width <= 0 || height <= 0 { return; }
+        unsafe {
+            let mut wr: RECT = unsafe { std::mem::zeroed() };
+            let mut cr: RECT = unsafe { std::mem::zeroed() };
+            if GetWindowRect(self.popup, &mut wr) == 0 || GetClientRect(self.popup, &mut cr) == 0 {
+                return;
+            }
+            let dx = (wr.right - wr.left) - (cr.right - cr.left);
+            let dy = (wr.bottom - wr.top) - (cr.bottom - cr.top);
+            SetWindowPos(
+                self.popup,
+                ptr::null_mut(),
+                0, 0, width + dx, height + dy,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE,
+            );
+        }
+        self.sync_client_size();
+    }
+
+    /// Set the main-window client size from persisted settings.
+    pub(crate) fn set_main_size(&mut self, width: i32, height: i32) {
+        if width <= 0 || height <= 0 { return; }
+        self.state().main_size = (width, height);
+        if self.state().main_mode {
+            self.apply_client_size(width, height);
+        }
+    }
+
+    /// Toggle the pin button: pinned popups stay above ordinary windows and
+    /// never auto-hide when the cursor leaves.
+    pub(crate) fn set_pinned(&mut self, pinned: bool) {
+        let st = self.state();
+        st.pinned = pinned;
+        if pinned { st.hide_deadline = None; }
+        set_topmost(st.popup, pinned);
     }
 
     /// Apply a saved size (physical pixels) and publish the resulting client
@@ -257,20 +666,26 @@ impl Windows {
         if !state.popup_visible {
             return;
         }
+        let was_main = state.main_mode;
+        let was_pinned = state.pinned;
+        state.pinned = false;
         unsafe {
-            ShowWindow(self.popup, SW_HIDE);
-            if state.interactive {
+            if was_pinned { set_topmost(state.popup, false); }
+            ShowWindow(state.popup, SW_HIDE);
+            if !was_main && state.interactive {
                 restore_no_activate(state.popup);
-                state.interactive = false;
                 let previous = state.previous_foreground;
                 if !previous.is_null() && IsWindow(previous) != 0 {
                     SetForegroundWindow(previous);
                 }
             }
         }
+        state.interactive = false;
         state.popup_visible = false;
+        crate::suggest::hide();
         crate::search_box::reset_focus();
         state.mouse_tracking = false;
+        state.hovered_action = None;
         state.pointer_entered = false;
         state.hide_deadline = None;
         state.emit(ShellEvent::Hidden);
@@ -312,6 +727,10 @@ impl Drop for Windows {
                 DestroyWindow(self.host);
             }
             if !self.state.is_null() {
+                let st = &mut *self.state;
+                if !st.edit_brush.is_null() {
+                    unsafe { DeleteObject(st.edit_brush as windows_sys::Win32::Graphics::Gdi::HGDIOBJ) };
+                }
                 drop(Box::from_raw(self.state));
             }
         }
@@ -322,7 +741,10 @@ fn register_class(instance: HINSTANCE, name: &str, proc: WNDPROC) -> Result<()> 
     let class_name = wide(name);
     let class = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        style: CS_HREDRAW | CS_VREDRAW,
+        // CS_DROPSHADOW gives the frameless window a system drop shadow on
+        // Windows 10 (CS_DROPSHADOW is ignored for child windows, harmless on
+        // the hidden host class).
+        style: CS_DROPSHADOW,
         lpfnWndProc: proc,
         cbClsExtra: 0,
         cbWndExtra: 0,
@@ -341,6 +763,54 @@ fn register_class(instance: HINSTANCE, name: &str, proc: WNDPROC) -> Result<()> 
     Ok(())
 }
 
+/// Outer window corner radius (DIP), matching design C's rounded frame.
+const WINDOW_RADIUS_DIP: i32 = 10;
+
+fn window_radius_px(dpi: u32) -> i32 {
+    crate::dpi::scale_size((WINDOW_RADIUS_DIP, WINDOW_RADIUS_DIP), dpi).1.max(1)
+}
+
+/// Clip the frameless window to a rounded rectangle with `SetWindowRgn`.
+/// Windows 10 ignores DWMWA_WINDOW_CORNER_PREFERENCE, so DWM alone leaves square
+/// corners. Maximized windows use the full work area (no rounding).
+fn apply_window_region(hwnd: HWND, dpi: u32) {
+    unsafe {
+        if IsZoomed(hwnd) != 0 {
+            SetWindowRgn(hwnd, ptr::null_mut(), 1);
+            return;
+        }
+        let mut cr: RECT = std::mem::zeroed();
+        if GetClientRect(hwnd, &mut cr) == 0 { return; }
+        let w = cr.right - cr.left;
+        let h = cr.bottom - cr.top;
+        if w <= 0 || h <= 0 { return; }
+        let r = window_radius_px(dpi);
+        let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, r * 2, r * 2);
+        if rgn.is_null() { return; }
+        // On success the system owns the region and deletes it with the window.
+        if SetWindowRgn(hwnd, rgn, 1) == 0 {
+            DeleteObject(rgn as *mut c_void);
+        }
+    }
+}
+
+unsafe fn paint_window_border(hdc: HDC, w: i32, h: i32, dpi: u32, theme: Theme) {
+    if w <= 1 || h <= 1 { return; }
+    // COLORREF is 0x00BBGGRR.
+    let color = if theme.is_dark() { 0x004C_3A2E } else { 0x00F0_E4D9 };
+    unsafe {
+        let pen = CreatePen(0, 1, color);
+        if pen.is_null() { return; }
+        let old_pen = SelectObject(hdc, pen);
+        let old_brush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
+        let r = window_radius_px(dpi);
+        RoundRect(hdc, 0, 0, w, h, r * 2, r * 2);
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        DeleteObject(pen);
+    }
+}
+
 unsafe fn set_round_corners(hwnd: HWND) {
     let pref = DWMWCP_ROUNDSMALL;
     unsafe {
@@ -350,13 +820,35 @@ unsafe fn set_round_corners(hwnd: HWND) {
             &pref as *const u32 as *const c_void,
             std::mem::size_of::<u32>() as u32,
         );
+        // Do NOT call DwmExtendFrameIntoClientArea here: extending a 1px DWM
+        // frame over the client area hides the 1px outer border that
+        // paint_window_border draws (it becomes transparent glass). winit's
+        // commented-out 1px margin experiment has the same problem. Shadow is
+        // provided by CS_DROPSHADOW on the registered window class instead.
     }
+    apply_window_region(hwnd, crate::dpi::for_window(hwnd));
 }
 
 fn restore_no_activate(hwnd: HWND) {
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex | WS_EX_NOACTIVATE) as isize);
+    }
+}
+
+/// Put the popup in the topmost band while the pin button is active.
+fn set_topmost(hwnd: HWND, topmost: bool) {
+    unsafe {
+        let after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        SetWindowPos(
+            hwnd,
+            after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
     }
 }
 
@@ -391,10 +883,34 @@ const CS_HREDRAW: u32 = 0x0002;
 const CS_VREDRAW: u32 = 0x0001;
 const WM_SIZE: u32 = 0x0005;
 const WM_NCHITTEST: u32 = 0x0084;
+const WM_ENTERSIZEMOVE: u32 = 0x0231;
 const WM_EXITSIZEMOVE: u32 = 0x0232;
 const WM_GETMINMAXINFO: u32 = 0x0024;
 const HTCLIENT: isize = 1;
 const HTCAPTION: isize = 2;
+const WM_NCCALCSIZE: u32 = 0x0083;
+const SM_CXFRAME: i32 = 32;
+const SM_CYFRAME: i32 = 33;
+const SM_CXPADDEDBORDER: i32 = 92;
+const HTLEFT: isize = 10;
+const HTRIGHT: isize = 11;
+const HTTOP: isize = 12;
+const HTTOPLEFT: isize = 13;
+const HTTOPRIGHT: isize = 14;
+const HTBOTTOM: isize = 15;
+const HTBOTTOMLEFT: isize = 16;
+const HTBOTTOMRIGHT: isize = 17;
+
+#[repr(C)]
+struct NcCalcSizeParams {
+    rgrc: [RECT; 3],
+    lppos: *mut WINDOWPOS,
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetSystemMetricsForDpi(nindex: i32, dpi: u32) -> i32;
+}
 
 #[repr(C)]
 struct MinMaxInfo {
@@ -424,17 +940,42 @@ fn sync_from_wndproc(st: &mut ShellState) {
 /// top bar into an HTCAPTION drag handle. Top-bar buttons stay HTCLIENT so
 /// their clicks still go through ACTION_CLICK.
 fn hit_test(hwnd: HWND, st: &mut ShellState, lparam: isize) -> LRESULT {
-    let native = unsafe { DefWindowProcW(hwnd, WM_NCHITTEST, 0, lparam) };
-    if native != HTCLIENT { return native; }
     let x = (lparam & 0xFFFF) as i16 as i32;
     let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+    // WM_NCCALCSIZE removes the standard invisible frame so content can span
+    // the full window (design topbar = 44 DIP without extra non-client band).
+    // Provide the resize handles that DefWindowProc no longer supplies.
+    if unsafe { IsZoomed(hwnd) } == 0 {
+        let mut wr: RECT = unsafe { std::mem::zeroed() };
+        if unsafe { GetWindowRect(hwnd, &mut wr) } != 0 {
+            let frame = crate::dpi::scale_size((920, 7), st.dpi).1.max(4);
+            let left = x <= wr.left + frame;
+            let right = x >= wr.right - frame;
+            let top = y <= wr.top + frame;
+            let bottom = y >= wr.bottom - frame;
+            let hit = match (top, bottom, left, right) {
+                (true, _, true, _) => HTTOPLEFT,
+                (true, _, _, true) => HTTOPRIGHT,
+                (_, true, true, _) => HTBOTTOMLEFT,
+                (_, true, _, true) => HTBOTTOMRIGHT,
+                (true, _, _, _) => HTTOP,
+                (_, true, _, _) => HTBOTTOM,
+                (_, _, true, _) => HTLEFT,
+                (_, _, _, true) => HTRIGHT,
+                _ => 0,
+            };
+            if hit != 0 { return hit; }
+        }
+    }
+    let native = unsafe { DefWindowProcW(hwnd, WM_NCHITTEST, 0, lparam) };
+    if native != HTCLIENT { return native; }
     let mut p = POINT { x, y };
     unsafe { ScreenToClient(hwnd, &mut p) };
     let mut rect: RECT = unsafe { std::mem::zeroed() };
     if unsafe { GetClientRect(hwnd, &mut rect) } == 0 { return HTCLIENT; }
-    let bar = crate::dpi::scale_size((920, 46), st.dpi).1;
+    let bar = crate::topbar::bar_height(st.dpi);
     if p.y >= 0 && p.y < bar && p.x >= 0 && p.x < rect.right
-        && action_from_point(p.x, p.y, rect.right, st.dpi).is_none()
+        && crate::topbar::action_at(p.x, p.y, rect.right, st.dpi, st.main_mode).is_none()
     {
         return HTCAPTION;
     }
@@ -480,6 +1021,22 @@ unsafe fn host_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 unsafe { (*state).emit(ShellEvent::ThemeChanged) };
             }
             1
+        }
+        WM_APP_SET_FAVORITE => {
+            if !state.is_null() {
+                let st = unsafe { &mut *state };
+                st.favorite = wparam != 0;
+                invalidate_topbar_of(st);
+            }
+            0
+        }
+        WM_APP_SET_THEME => {
+            if !state.is_null() {
+                let st = unsafe { &mut *state };
+                st.theme = if wparam != 0 { Theme::Dark } else { Theme::Light };
+                invalidate_topbar_of(st);
+            }
+            0
         }
         crate::tray::WM_APP_TRAY_CALLBACK => {
             // The shell can deliver the icon callback with SendMessage. Such
@@ -533,6 +1090,26 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
 }
 
 unsafe fn popup_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_NCCALCSIZE {
+        if wparam == 0 {
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        // Frameless client: default proposed rect is the full window rect.
+        // When maximized, inset by the resize frame on all sides so the window
+        // stays inside the monitor work area instead of covering the taskbar
+        // edge (standard Win32 custom-frame handling).
+        let params = unsafe { &mut *(lparam as *mut NcCalcSizeParams) };
+        let dpi = crate::dpi::for_window(hwnd);
+        if unsafe { IsZoomed(hwnd) } != 0 {
+            let fx = unsafe { GetSystemMetricsForDpi(SM_CXFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) };
+            let fy = unsafe { GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) };
+            params.rgrc[0].left += fx;
+            params.rgrc[0].right -= fx;
+            params.rgrc[0].top += fy;
+            params.rgrc[0].bottom -= fy;
+        }
+        return 0;
+    }
     let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ShellState };
     if state.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -542,6 +1119,20 @@ unsafe fn popup_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         WM_NCDESTROY => {
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
             0
+        }
+        WM_COMMAND => {
+            let id = (wparam & 0xFFFF) as i32;
+            let code = ((wparam >> 16) & 0xFFFF) as u32;
+            const EN_CHANGE: u32 = 0x0300;
+            if id == crate::search_box::ID_SEARCH_EDIT
+                && code == EN_CHANGE
+                && crate::search_box::is_edit(lparam as HWND)
+                && !crate::search_box::is_programmatic()
+            {
+                st.emit(ShellEvent::SearchChanged { text: crate::search_box::text() });
+                return 0;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_CLOSE => {
             // Never destroy the popup: ShellState's handles and GWLP_USERDATA
@@ -558,10 +1149,28 @@ unsafe fn popup_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             0
         }
         WM_LBUTTONDOWN => {
+            // Any click on the host client area is outside the search Edit
+            // (clicks inside the Edit arrive as WM_PARENTNOTIFY instead), so
+            // dismiss the suggestion flyout like egui's CloseOnClickOutside.
+            crate::suggest::hide();
+            // Forward mouse-down immediately so Ultralight starts text
+            // selection before the following moves/up arrive (previously the
+            // deferred ACTION_CLICK reordered it after WM_LBUTTONUP).
+            st.emit(ShellEvent::Mouse { msg, wparam, lparam });
             // Let the message loop handle focus changes and top-bar hit tests;
             // the loop owns the `Windows` object needed for those transitions.
             post_action(st.host, ACTION_CLICK, lparam);
             0
+        }
+        WM_NCLBUTTONDOWN => {
+            // Caption/border drags do not move keyboard focus away from the
+            // Edit, so explicitly dismiss the suggestion flyout as well.
+            crate::suggest::hide();
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_ACTIVATE if (wparam & 0xFFFF) == WA_INACTIVE as usize => {
+            crate::suggest::hide();
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_PARENTNOTIFY if (wparam & 0xFFFF) == WM_LBUTTONDOWN_MSG as usize => {
             // Clicking the native search Edit sends WM_PARENTNOTIFY to the
@@ -570,12 +1179,19 @@ unsafe fn popup_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             post_action(st.host, ACTION_CLICK, lparam);
             0
         }
+        WM_MOVE => {
+            // Suggestion popup is a separate top-level window; Windows does
+            // not move it with the owner, so re-anchor on every move step.
+            crate::suggest::reposition();
+            0
+        }
         WM_MOUSEHWHEEL | WM_MOUSEWHEEL => {
             st.emit(ShellEvent::Mouse { msg, wparam, lparam });
             0
         }
         WM_MOUSEMOVE => {
             track_mouse_leave(hwnd, st);
+            update_topbar_hover(st, crate::loword_lparam(lparam), crate::hiword_lparam(lparam));
             st.emit(ShellEvent::Mouse { msg, wparam, lparam });
             0
         }
@@ -583,25 +1199,32 @@ unsafe fn popup_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             st.emit(ShellEvent::Mouse { msg, wparam, lparam });
             0
         }
-        WM_RBUTTONUP => {
+        WM_SETCURSOR => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        WM_RBUTTONDOWN | WM_RBUTTONUP => {
             st.emit(ShellEvent::Mouse { msg, wparam, lparam });
             0
         }
         WM_MOUSELEAVE => {
             // TME_LEAVE is one-shot: re-arm on the next WM_MOUSEMOVE.
             st.mouse_tracking = false;
-            // GoldenDict-ng's leaveEvent never hides directly: combo boxes
-            // and window moves generate spurious leave events, so it checks
-            // the cursor coordinates and mouse buttons, then starts a
-            // 400 ms one-shot timer. The shell's timer poll cancels it when
-            // the pointer is back inside (enterEvent).
-            arm_hide_timer(hwnd, st);
+            clear_topbar_hover(st);
+            st.emit(ShellEvent::Mouse { msg, wparam: 0, lparam: 0 });
+            if !st.main_mode {
+                // GoldenDict-ng's leaveEvent never hides directly: combo boxes
+                // and window moves generate spurious leave events, so it checks
+                // the cursor coordinates and mouse buttons, then starts a
+                // 400 ms one-shot timer. The shell's timer poll cancels it when
+                // the pointer is back inside (enterEvent).
+                arm_hide_timer(hwnd, st);
+            }
             0
         }
         WM_DPICHANGED => {
             let dpi = (wparam as u32) & 0xFFFF;
             let suggested = unsafe { *(lparam as *const RECT) };
             st.dpi = dpi;
+            clear_topbar_hover(st);
+            apply_window_region(hwnd, dpi);
             unsafe {
                 SetWindowPos(
                     hwnd,
@@ -615,7 +1238,7 @@ unsafe fn popup_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             }
             let mut cr: RECT = unsafe { std::mem::zeroed() };
             unsafe { GetClientRect(hwnd, &mut cr) };
-            crate::search_box::layout(cr.right - cr.left, dpi);
+            crate::search_box::layout(cr.right - cr.left, dpi, st.main_mode, 0);
             sync_from_wndproc(st);
             st.emit(ShellEvent::DpiChanged { dpi });
             0
@@ -629,18 +1252,50 @@ unsafe fn popup_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         WM_SIZE => {
             let mut cr: RECT = unsafe { std::mem::zeroed() };
             unsafe { GetClientRect(hwnd, &mut cr) };
-            crate::search_box::layout(cr.right - cr.left, st.dpi);
+            let client_w = cr.right - cr.left;
+            apply_window_region(hwnd, st.dpi);
+            crate::search_box::layout(client_w, st.dpi, st.main_mode, 0);
+            clear_topbar_hover(st);
             sync_from_wndproc(st);
-            unsafe { InvalidateRect(hwnd, ptr::null(), 1) };
+            unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+            0
+        }
+        WM_CTLCOLOREDIT | 0x0138 => {
+            // Match the native Edit background to the card colour in both
+            // themes; 0x0138 is WM_CTLCOLORSTATIC for classic Edit internals.
+            let hdc = wparam as HDC;
+            ensure_edit_brush(st);
+            let tokens = st.theme.tokens();
+            unsafe {
+                SetBkColor(hdc, tokens.card);
+                SetTextColor(hdc, tokens.text);
+            }
+            st.edit_brush as LRESULT
+        }
+        WM_ENTERSIZEMOVE => {
+            st.in_size_move = true;
+            st.hide_deadline = None;
             0
         }
         WM_EXITSIZEMOVE => {
+            st.in_size_move = false;
+            st.hide_deadline = None;
+            // The pointer is commonly still on the sizing border just outside
+            // the client rect after release. Treat the resize like a fresh
+            // show so the 60 px proximity rule applies instead of immediately
+            // starting the 400 ms hide countdown.
+            if !st.main_mode {
+                st.pointer_entered = false;
+            }
             st.emit(ShellEvent::SizeCommitted);
             0
         }
         WM_GETMINMAXINFO => {
             let info = unsafe { &mut *(lparam as *mut MinMaxInfo) };
-            let (w, h) = crate::dpi::scale_size((420, 260), st.dpi);
+            // Main mode keeps room for title + six actions + three window
+            // controls so resizing cannot clip the action cluster.
+            let min_w = if st.main_mode { 560 } else { 420 };
+            let (w, h) = crate::dpi::scale_size((min_w, 260), st.dpi);
             info.pt_min_track_size.x = w;
             info.pt_min_track_size.y = h;
             0
@@ -652,15 +1307,37 @@ unsafe fn popup_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             let mut rect: RECT = unsafe { std::mem::zeroed() };
             unsafe { GetClientRect(hwnd, &mut rect) };
             let dpi = st.dpi;
-            let bar = crate::dpi::scale_size((920, 46), dpi).1;
+            let bar = crate::topbar::bar_height(dpi);
             // Paint the page first (a full repaint clears only the viewport),
             // then the native top bar only when the update region covers it.
             // Scrolling invalidates just the viewport, so the top bar is not
             // erased/redrawn at 60 fps.
             let viewport = ps.rcPaint.bottom > bar;
-            st.emit(ShellEvent::Repaint { hdc, viewport });
+            let paint = (
+                ps.rcPaint.left,
+                ps.rcPaint.top,
+                ps.rcPaint.right,
+                ps.rcPaint.bottom,
+            );
+            st.emit(ShellEvent::Repaint { hdc, viewport, paint });
             if ps.rcPaint.top < bar {
-                crate::topbar::paint(hdc, rect.right - rect.left, dpi, st.theme, st.pinned);
+                crate::topbar::paint(
+                    hdc,
+                    rect.right - rect.left,
+                    dpi,
+                    st.theme,
+                    st.pinned,
+                    st.favorite,
+                    st.main_mode,
+                    unsafe { IsZoomed(hwnd) != 0 },
+                    st.hovered_action,
+                );
+            }
+            // Frameless client: draw the 1 DIP outer border last so it sits over
+            // both the native surfaces and the embedded dictionary viewport.
+            let maximized = unsafe { IsZoomed(hwnd) != 0 };
+            if !maximized && st.main_mode {
+                paint_window_border(hdc, rect.right - rect.left, rect.bottom - rect.top, dpi, st.theme);
             }
             unsafe { EndPaint(hwnd, &ps) };
             0
@@ -670,15 +1347,22 @@ unsafe fn popup_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             // theme change must invalidate its strip explicitly.
             let mut cr: RECT = unsafe { std::mem::zeroed() };
             unsafe { GetClientRect(hwnd, &mut cr) };
-            let bar = crate::dpi::scale_size((920, 46), st.dpi).1;
+            let bar = crate::topbar::bar_height(st.dpi);
             let rect = RECT { left: 0, top: 0, right: cr.right, bottom: bar };
             unsafe { InvalidateRect(hwnd, &rect, 0) };
             st.emit(ShellEvent::ThemeChanged);
             0
         }
         WM_KILLFOCUS => {
-            // Focus loss alone is not a hide reason in GoldenDict-ng (the
-            // popup is no-activate by default). The geometry poll decides.
+            // Focus loss alone is not a window-hide reason in GoldenDict-ng
+            // (the popup is no-activate by default); only the suggestion
+            // flyout belongs to the search Edit and must dismiss with it.
+            let next = lparam as HWND;
+            if next != crate::search_box::edit_hwnd()
+                && !crate::suggest::owns_window(next)
+            {
+                crate::suggest::hide();
+            }
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -714,6 +1398,12 @@ pub(crate) fn client_rect_on_screen(hwnd: HWND) -> Option<RECT> {
     })
 }
 
+pub(crate) fn frame_rect_on_screen(hwnd: HWND) -> Option<RECT> {
+    let mut rect: RECT = unsafe { std::mem::zeroed() };
+    if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 { return None; }
+    Some(rect)
+}
+
 pub(crate) fn cursor_in_rect(p: Point, rect: &RECT) -> bool {
     p.x >= rect.left && p.x < rect.right && p.y >= rect.top && p.y < rect.bottom
 }
@@ -734,9 +1424,12 @@ pub(crate) fn mouse_button_down() -> bool {
 /// GoldenDict-ng's `leaveEvent`: start the one-shot hide timer only when
 /// unpinned, no mouse buttons are held, and the cursor really is outside.
 fn arm_hide_timer(hwnd: HWND, st: &mut ShellState) {
-    if !st.popup_visible || st.pinned { return; }
+    if !st.popup_visible || st.pinned || st.main_mode || st.in_size_move { return; }
     if mouse_button_down() { st.hide_deadline = None; return; }
-    let Some(rect) = client_rect_on_screen(hwnd) else { return; };
+    // The popup uses a native WS_THICKFRAME resize border. Resting on that
+    // border is still inside the visible window, so only arm the countdown
+    // after the cursor leaves the whole window rect.
+    let Some(rect) = frame_rect_on_screen(hwnd) else { return; };
     if cursor_in_rect(cursor_point(), &rect) { st.hide_deadline = None; return; }
     if st.hide_deadline.is_none() {
         st.hide_deadline = Some(Instant::now() + HIDE_GRACE);
@@ -762,37 +1455,22 @@ fn post_action(host: HWND, action: usize, data: isize) {
     unsafe { PostMessageW(host, WM_APP_SHELL_ACTION, action, data) };
 }
 
-pub(crate) fn click_event(lparam: isize) -> ShellEvent {
-    ShellEvent::Mouse { msg: WM_LBUTTONDOWN_MSG, wparam: 1, lparam }
-}
-
 /// Top-bar button identifiers, used by `TopbarAction`.
-pub(crate) fn action_from_point(x: i32, y: i32, width: i32, dpi: u32) -> Option<TopbarAction> {
-    let icon = crate::dpi::scale_size((40, 40), dpi).0;
-    let height = crate::dpi::scale_size((920, 46), dpi).1;
-    if y < 0 || y > height {
-        return None;
-    }
-    // Left cluster: history back/forward; the space between them and the
-    // right-hand strip belongs to the search Edit and the HTCAPTION drag area.
-    if x < icon {
-        return Some(TopbarAction::HistoryBack);
-    }
-    if x < icon * 2 {
-        return Some(TopbarAction::HistoryForward);
-    }
-    // Right-hand button strip is 6 icons.
-    let first = width - icon * 6;
-    if x < first {
-        return None;
-    }
-    match (x - first) / icon {
-        0 => Some(TopbarAction::Pronounce),
-        1 => Some(TopbarAction::Favorite),
-        2 => Some(TopbarAction::Pin),
-        3 => Some(TopbarAction::Settings),
-        4 => Some(TopbarAction::MinimizeToTray),
-        5 => Some(TopbarAction::Close),
-        _ => None,
-    }
+pub(crate) fn action_from_point(
+    x: i32, y: i32, width: i32, dpi: u32, main_mode: bool,
+) -> Option<TopbarAction> {
+    use crate::topbar::BarAction;
+    let action = crate::topbar::action_at(x, y, width, dpi, main_mode)?;
+    Some(match action {
+        BarAction::HistoryBack => TopbarAction::HistoryBack,
+        BarAction::HistoryForward => TopbarAction::HistoryForward,
+        BarAction::Pronounce => TopbarAction::Pronounce,
+        BarAction::Favorite => TopbarAction::Favorite,
+        BarAction::Pin => TopbarAction::Pin,
+        BarAction::OpenMain => TopbarAction::OpenMain,
+        BarAction::Settings => TopbarAction::Settings,
+        BarAction::Minimize => TopbarAction::MinimizeToTray,
+        BarAction::MaximizeRestore => TopbarAction::MaximizeRestore,
+        BarAction::Close => TopbarAction::Close,
+    })
 }

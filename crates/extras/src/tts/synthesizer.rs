@@ -53,13 +53,30 @@ impl Default for BaiduCredentials {
 #[derive(Debug, Clone)]
 pub struct Synthesizer {
     cache: AudioCache,
-    proxy: Option<String>,
-    baidu: BaiduCredentials,
+    local_engine: String,
+    edge_client: EdgeTts,
+    baidu_client: BaiduTts,
 }
 
 impl Synthesizer {
-    pub fn new(cache: &AudioCache, proxy: Option<&str>, baidu: BaiduCredentials) -> Self {
-        Self { cache: cache.clone(), proxy: proxy.map(str::to_string), baidu }
+    pub fn new(
+        cache: &AudioCache,
+        proxy: Option<&str>,
+        baidu: BaiduCredentials,
+        local_engine: impl Into<String>,
+    ) -> Self {
+        let local_engine = local_engine.into();
+        let edge_client = EdgeTts::new(cache, proxy);
+        let baidu_client = BaiduTts::new(
+            &baidu.api_key, &baidu.secret_key, baidu.per,
+            &baidu.cuid, cache, proxy,
+        );
+        Self {
+            cache: cache.clone(),
+            local_engine,
+            edge_client,
+            baidu_client,
+        }
     }
 
     pub fn synthesize(
@@ -67,15 +84,23 @@ impl Synthesizer {
     ) -> Result<Audio> {
         let bytes = match engine {
             Engine::Microsoft => {
-                EdgeTts::new(&self.cache, self.proxy.as_deref()).synthesize(text, tag, rate, pitch)?
+                self.edge_client.synthesize(text, tag, rate, pitch)?
             }
             Engine::Baidu => {
-                BaiduTts::new(
-                    &self.baidu.api_key, &self.baidu.secret_key, self.baidu.per,
-                    &self.baidu.cuid, &self.cache, self.proxy.as_deref(),
-                ).synthesize(text, tag, rate, pitch)?
+                self.baidu_client.synthesize(text, tag, rate, pitch)?
             }
-            Engine::Local => LocalTts.synthesize(text, tag, rate)?,
+            Engine::Local => {
+                let rate_s = rate.to_string();
+                let pitch_s = pitch.to_string();
+                let parts = ["v1", "local", self.local_engine.as_str(), tag, &rate_s, &pitch_s, text];
+                if let Some(bytes) = self.cache.get(&parts) {
+                    bytes
+                } else {
+                    let bytes = LocalTts.synthesize(text, tag, rate, pitch, &self.local_engine)?;
+                    self.cache.put(&bytes, &parts)?;
+                    bytes
+                }
+            }
         };
         let extension = match engine { Engine::Local => "wav", _ => "mp3" };
         Ok(Audio { bytes, extension, tag: tag.into() })

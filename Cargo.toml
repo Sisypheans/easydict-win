@@ -9,6 +9,7 @@ members = [
     "crates/entry-render",
     "crates/storage",
     "crates/extras",
+    "crates/ocr",
     "crates/app",
     "xtask",
 ]
@@ -30,6 +31,7 @@ jp-tokenizer = { path = "crates/jp-tokenizer" }
 entry-render = { path = "crates/entry-render" }
 storage = { path = "crates/storage" }
 extras = { path = "crates/extras" }
+ocr = { path = "crates/ocr" }
 
 # Win32 C API. Feature names are verified against windows-sys 0.101 on first check.
 # Features are declared once here and shared by every crate (windows-sys is a
@@ -44,12 +46,15 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_System_WindowsProgramming",
     "Win32_UI_Controls",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_Ime",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

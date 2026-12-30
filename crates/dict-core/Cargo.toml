@@ -10,3 +10,4 @@ mdictlib.workspace = true
 storage.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+serde_json.workspace = true

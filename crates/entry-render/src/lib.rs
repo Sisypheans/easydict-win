@@ -13,7 +13,7 @@ pub mod url;
 
 pub use html::{Providers, RenderOptions, Section, escape_html, render};
 pub use style::{BASE_CSS, EMPTY_STATE_CSS, TOGGLE_SCRIPT};
-pub use url::{RES_PREFIX, encode_path, resolve_resource, rewrite_resources};
+pub use url::{RES_PREFIX, decode_path, encode_path, resolve_resource, rewrite_resources};
 
 /// Clean a clipboard selection: collapse whitespace, trim punctuation on both
 /// ends (same character set as `EntryRenderer.sanitizeSelection`).

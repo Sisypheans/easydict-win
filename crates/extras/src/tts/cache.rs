@@ -43,7 +43,6 @@ impl AudioCache {
         std::fs::write(&temp, bytes)?;
         if file.is_file() { std::fs::remove_file(&file)?; }
         std::fs::rename(&temp, &file)?;
-        self.prune();
         Ok(())
     }
 

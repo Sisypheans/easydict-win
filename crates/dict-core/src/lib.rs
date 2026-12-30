@@ -5,10 +5,12 @@
 //! `.mdd` / `.css` / `.js` siblings by base name (Android DictionaryManager
 //! rules), and exposes lookup / prefix / resource over the enabled subset.
 
+mod deinflect;
 mod mdict;
 
 use std::collections::{HashMap, VecDeque};
 
+pub use deinflect::lemmas as deinflect_lemmas;
 pub use mdict::{DictionarySet, ResourceKey, display_title, normalise_resource_key};
 
 use storage::DictDoc;
@@ -71,6 +73,22 @@ impl ResultCache {
 /// Build a `DictionarySet` from the imported document list.
 pub fn open_docs(docs: &[DictDoc]) -> Result<DictionarySet> {
     DictionarySet::open(docs)
+}
+
+/// Rebuild from `docs` reusing MDX instances already opened in `previous`.
+/// Used when dictionary order or enabled flags change.
+pub fn reopen_docs(previous: &DictionarySet, docs: &[DictDoc]) -> Result<DictionarySet> {
+    DictionarySet::reopen(previous, docs)
+}
+
+/// Incremental refresh after structural changes: reuses opened MDX instances
+/// except the ids that were added, removed or affected by companion changes.
+pub fn refresh_docs(
+    previous: &DictionarySet,
+    docs: &[DictDoc],
+    invalidated: &std::collections::HashSet<i64>,
+) -> Result<DictionarySet> {
+    DictionarySet::refresh(previous, docs, invalidated)
 }
 
 #[cfg(test)]

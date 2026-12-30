@@ -13,6 +13,37 @@ const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
 const MAX_ATTEMPTS: usize = 5;
 
+/// Write Unicode text to the clipboard (used by the result-page context menu).
+pub fn write_unicode_text(text: &str) -> bool {
+    for _ in 0..MAX_ATTEMPTS {
+        if unsafe { OpenClipboard(ptr::null_mut()) } == 0 {
+            std::thread::yield_now();
+            continue;
+        }
+        let ok = unsafe {
+            EmptyClipboard();
+            let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            let bytes = units.len() * std::mem::size_of::<u16>();
+            let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if h.is_null() {
+                false
+            } else {
+                let p = GlobalLock(h);
+                if p.is_null() {
+                    false
+                } else {
+                    ptr::copy_nonoverlapping(units.as_ptr() as *const u8, p as *mut u8, bytes);
+                    GlobalUnlock(h);
+                    !SetClipboardData(CF_UNICODETEXT, h).is_null()
+                }
+            }
+        };
+        unsafe { CloseClipboard() };
+        return ok;
+    }
+    false
+}
+
 pub(crate) fn sequence_number() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }

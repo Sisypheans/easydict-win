@@ -9,7 +9,10 @@ mod dicts;
 mod split;
 
 pub use analysis::JpTokenizer;
-pub use dicts::{DictType, Source, dic_path, download_url, install, installed, latest_version};
+pub use dicts::{
+    DictType, Source, active, dic_path, download_url, install, install_with_progress,
+    installed, installed_version, is_newer, latest_version, remove,
+};
 pub use split::{headword, sentences};
 
 #[derive(Debug, thiserror::Error)]
@@ -25,5 +28,6 @@ pub struct Morpheme {
     pub surface: String,
     pub dictionary_form: String,
     pub normalized_form: String,
+    pub reading_form: String,
     pub pos: [String; 6],
 }

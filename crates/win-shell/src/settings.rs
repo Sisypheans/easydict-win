@@ -1,31 +1,34 @@
 //! Native Win32 settings / dictionary-management window.
 //!
-//! The UI shell keeps its business logic out: the dialog works on a plain
-//! value snapshot and returns the operations to apply, so `app` owns SQLite,
-//! config files and the dictionary set. It is modal (nested message loop),
-//! uses only native controls, and never starts a background thread.
+//! The UI shell keeps its business logic out: the window works on a plain
+//! value snapshot and publishes operations to the host, so `app` owns SQLite,
+//! config files and the dictionary set. Like iced's message/update model, the
+//! settings window is non-modal: it never blocks the host event loop, never
+//! disables the parent, and callbacks only enqueue messages for the host to
+//! process on its normal event tick.
 //!
-//! Layout follows GoldenDict-ng's Preferences: a top tab bar, one group box
-//! per page, and a button row pinned to the bottom outside the tab area. All
-//! strings come from `i18n::strings()` (system UI language), and every
-//! coordinate is scaled by the window's per-monitor DPI.
+//! Pages mirror the Android settings screens: dictionaries, general, popup,
+//! audio/TTS engine settings (`TtsSettingsActivity`), network + online
+//! translation engines (`OnlineEnginesActivity` / `OnlineEngineSettingsActivity`)
+//! and AnkiConnect + card style (`AnkiSettingsActivity`).
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::Dialogs::*;
-use windows_sys::Win32::UI::Controls::{
-    ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, NMHDR, TCIF_TEXT,
-    TCM_GETCURSEL, TCM_INSERTITEMW, TCN_SELCHANGE, TCITEMW, WC_TABCONTROLW,
-};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, WM_MOUSELEAVE};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::i18n::strings;
+use crate::i18n::{Lang, strings};
+use crate::settings_ui::{self as ui, ButtonKind, Palette};
+use crate::theme::Theme;
 use crate::window::{SharedHwnd, wide};
 use crate::Result;
 
@@ -37,6 +40,7 @@ const ID_REMOVE: u16 = 102;
 const ID_TOGGLE: u16 = 103;
 const ID_UP: u16 = 104;
 const ID_DOWN: u16 = 105;
+const ID_DICT_DETAILS: u16 = 106;
 const ID_DBLCLICK: u16 = 200;
 const ID_ZOOM: u16 = 201;
 const ID_IDLE: u16 = 202;
@@ -45,30 +49,121 @@ const ID_ANKI_ENDPOINT: u16 = 204;
 const ID_ANKI_DECK: u16 = 205;
 const ID_ANKI_MODEL: u16 = 206;
 const ID_VOLUME: u16 = 207;
-const ID_ONLINE_ENGINE: u16 = 208;
+const ID_ANKI_TAGS: u16 = 209;
+const ID_ANKI_FONT: u16 = 210;
+const ID_THEME: u16 = 211;
+const ID_QUICK_HOTKEY: u16 = 212;
+const ID_MAIN_HOTKEY: u16 = 213;
+const ID_QUICK_BIND: u16 = 214;
+const ID_MAIN_BIND: u16 = 215;
+const ID_OCR_HOTKEY: u16 = 216;
+const ID_OCR_BIND: u16 = 217;
 const ID_WARMUP: u16 = 300;
+const ID_AUTOSTART: u16 = 306;
 const ID_ANKI_ENABLED: u16 = 301;
 const ID_AUTO_PRONOUNCE: u16 = 302;
+const ID_ANKI_PHONETIC: u16 = 303;
+const ID_ANKI_SENTENCE: u16 = 304;
+const ID_ANKI_AUDIO: u16 = 305;
 const ID_SAVE: u16 = 400;
 const ID_CANCEL: u16 = 401;
+
+// TTS engine page controls.
+const ID_TTS_ENGINE_LIST: u16 = 500;
+const ID_TTS_ENGINE_UP: u16 = 502;
+const ID_TTS_ENGINE_DOWN: u16 = 503;
+const ID_TTS_LOCAL_VOICE: u16 = 504;
+const ID_TTS_BAIDU_KEY: u16 = 505;
+const ID_TTS_BAIDU_SECRET: u16 = 506;
+const ID_TTS_BAIDU_PER: u16 = 507;
+const ID_TTS_LANG_LIST: u16 = 510;
+const ID_TTS_LANG_ADD: u16 = 512;
+const ID_TTS_LANG_REMOVE: u16 = 513;
+const ID_TTS_RATE: u16 = 514;
+const ID_TTS_PITCH: u16 = 515;
+const ID_TTS_PREVIEW: u16 = 516;
+const ID_TTS_LANG_ADD_PICK: u16 = 517;
+const ID_TTS_LOCAL_LABEL: u16 = 540;
+const ID_TTS_BAIDU_KEY_LABEL: u16 = 541;
+const ID_TTS_BAIDU_SECRET_LABEL: u16 = 542;
+const ID_TTS_BAIDU_PER_LABEL: u16 = 543;
+const ID_TTS_EXTRA_HINT: u16 = 544;
+const ID_TTS_LANG_TUNE_LBL: u16 = 545;
+
+// Online engines page controls.
+const ID_ONLINE_LIST: u16 = 520;
+const ID_ONLINE_UP: u16 = 522;
+const ID_ONLINE_DOWN: u16 = 523;
+const ID_ONLINE_ADD_INDEX: u16 = 524;
+const ID_ONLINE_ADD_DEEPSEEK: u16 = 525;
+const ID_ONLINE_REMOVE: u16 = 526;
+const ID_ONLINE_NAME: u16 = 530;
+const ID_ONLINE_API_BASE: u16 = 531;
+const ID_ONLINE_API_KEY: u16 = 532;
+const ID_ONLINE_MODEL: u16 = 533;
+const ID_ONLINE_TEMP: u16 = 534;
+const ID_ONLINE_MAX_TOKENS: u16 = 535;
+const ID_ONLINE_PROMPT: u16 = 536;
+const ID_ONLINE_MODEL_PICK: u16 = 537;
+// Language settings page.
+const ID_LANGUAGE_JAPANESE: u16 = 600;
+const ID_LANGUAGE_OCR: u16 = 601;
 
 /// Page ids stored in `Control::page`: 0 = always visible, 1..6 = tab index+1.
 const PAGE_DICT: u8 = 1;
 const PAGE_GENERAL: u8 = 2;
-const PAGE_POPUP: u8 = 3;
 const PAGE_AUDIO: u8 = 4;
 const PAGE_NETWORK: u8 = 5;
 const PAGE_ANKI: u8 = 6;
+const PAGE_LANGUAGE: u8 = 7;
+
+/// Sidebar order (index -> `Control::page`). The popup-information page was
+/// removed because it had no editable settings.
+const PAGE_ORDER: [u8; 6] = [PAGE_DICT, PAGE_GENERAL, PAGE_AUDIO, PAGE_NETWORK, PAGE_ANKI, PAGE_LANGUAGE];
+/// Logical layout: existing page controls are translated by this offset to
+/// make room for the custom sidebar and the page header.
+const CONTENT_DX: i32 = 208;
+const CONTENT_DY: i32 = 92;
+const SIDEBAR_W: i32 = 188;
+const NAV_TOP: i32 = 76;
+const NAV_H: i32 = 36;
+const NAV_PITCH: i32 = 44;
+
+fn is_toggle_id(id: u16) -> bool {
+    (300..=306).contains(&id)
+}
+
+fn is_picker_id(id: u16) -> bool {
+    matches!(id, ID_THEME | ID_ANKI_FONT | ID_TTS_LOCAL_VOICE | ID_TTS_LANG_ADD_PICK | ID_ONLINE_MODEL_PICK)
+}
+
+fn is_setting_edit_id(id: u16) -> bool {
+    matches!(id, 200..=217 | 505..=515 | 530..=536)
+}
+
+fn is_field_frame_id(id: u16) -> bool {
+    is_setting_edit_id(id) || matches!(id, ID_LIST | ID_TTS_ENGINE_LIST | ID_TTS_LANG_LIST | ID_ONLINE_LIST)
+}
 
 const LB_ADDSTRING: u32 = 0x0180;
 const LB_RESETCONTENT: u32 = 0x0184;
 const LB_SETCURSEL: u32 = 0x0186;
 const LB_GETCURSEL: u32 = 0x0188;
+const LBN_SELCHANGE: usize = 1;
+const CBN_SELCHANGE: usize = 1;
+const CB_ADDSTRING: u32 = 0x0143;
+const CB_GETCURSEL: u32 = 0x0147;
+const CB_RESETCONTENT: u32 = 0x014B;
+const CB_SETCURSEL: u32 = 0x014E;
+const CBS_DROPDOWN: u32 = 0x0002;
+const CBS_DROPDOWNLIST: u32 = 0x0003;
 const BM_GETCHECK: u32 = 0x00F0;
 const BM_SETCHECK: u32 = 0x00F1;
 const BST_CHECKED: usize = 1;
 const WM_SETFONT: u32 = 0x0030;
 const DEFAULT_GUI_FONT: i32 = 17;
+const ES_WANTRETURN: u32 = 0x1000;
+const ES_AUTOVSCROLL_U: u32 = ES_AUTOVSCROLL as u32;
 // windows-sys declares control-style constants as i32 and WS_* as u32.
 const BS_GROUPBOX_U: u32 = BS_GROUPBOX as u32;
 const BS_AUTOCHECKBOX_U: u32 = BS_AUTOCHECKBOX as u32;
@@ -77,10 +172,49 @@ const LBS_HASSTRINGS_U: u32 = LBS_HASSTRINGS as u32;
 const ES_AUTOHSCROLL_U: u32 = ES_AUTOHSCROLL as u32;
 
 static DPI: OnceLock<u32> = OnceLock::new();
+static UPDATING: AtomicBool = AtomicBool::new(false);
+static SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
 
 /// Scale a logical (96 DPI) coordinate to the settings window's DPI.
 fn s(v: i32) -> i32 {
     crate::dpi::scale_size((v, 0), *DPI.get().unwrap_or(&96)).0
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalVoiceOption {
+    pub name: String,
+    pub culture: String,
+}
+
+/// One online translation engine, mirroring `extras::online::Engine` without
+/// making `win-shell` depend on `extras`.
+#[derive(Debug, Clone)]
+pub struct OnlineEngineValue {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub api_base: String,
+    pub api_key: String,
+    pub model: String,
+    pub temperature: f32,
+    pub max_tokens: u32,
+    pub prompt: String,
+    /// Model choices shown in the dropdown (`models_for(id)`), never persisted.
+    pub models: Vec<String>,
+}
+
+/// Values for the TTS preview / Baidu test button. Carries unsaved form
+/// values so the Baidu key/secret/per test uses exactly what is typed.
+#[derive(Debug, Clone)]
+pub struct PreviewRequest {
+    pub engine: String,
+    pub tag: String,
+    pub rate: f32,
+    pub pitch: f32,
+    pub baidu_api_key: String,
+    pub baidu_secret_key: String,
+    pub baidu_per: i32,
+    pub local_engine: String,
 }
 
 /// Editable settings exposed by the dialog.
@@ -88,17 +222,44 @@ fn s(v: i32) -> i32 {
 pub struct SettingsValues {
     pub double_click_window_ms: u32,
     pub zoom_percent: u32,
+    pub autostart: bool,
     pub renderer_idle_timeout_seconds: u32,
     pub warm_up_renderer: bool,
+    /// `system` | `light` | `dark`.
+    pub theme_mode: String,
+    pub quick_hotkey: String,
+    pub main_hotkey: String,
+    pub ocr_hotkey: String,
     pub proxy: String,
     pub anki_endpoint: String,
     pub anki_deck: String,
     pub anki_model: String,
+    pub anki_tags: String,
+    pub anki_show_phonetic_on_front: bool,
+    pub anki_show_sentence_on_front: bool,
+    pub anki_speak_on_front: bool,
+    pub anki_font_size: String,
     pub anki_enabled: bool,
     pub volume_percent: u32,
     pub auto_pronounce: bool,
-    /// Whether the first configured online translation engine is enabled.
-    pub online_engine_enabled: bool,
+    // TTS engine settings (port of TtsPrefs).
+    pub tts_engine_order: Vec<String>,
+    pub tts_enabled_engines: Vec<String>,
+    pub tts_selected_engine: String,
+    pub tts_local_engine: String,
+    pub tts_local_engine_label: String,
+    pub tts_baidu_api_key: String,
+    pub tts_baidu_secret_key: String,
+    pub tts_baidu_per: i32,
+    pub tts_languages: BTreeMap<String, Vec<String>>,
+    pub tts_rate: BTreeMap<String, f32>,
+    pub tts_pitch: BTreeMap<String, f32>,
+    pub local_voices: Vec<LocalVoiceOption>,
+    pub language_catalog: Vec<String>,
+    // Online translation engines.
+    pub online_engines: Vec<OnlineEngineValue>,
+    /// Default engines used by the Add buttons (Index-Translate / DeepSeek).
+    pub online_templates: Vec<OnlineEngineValue>,
 }
 
 /// One row in the dictionary list, keyed by the SQLite document id.
@@ -107,11 +268,15 @@ pub struct DictRow {
     pub id: i64,
     pub name: String,
     pub enabled: bool,
+    pub title: String,
+    pub format: String,
+    pub size_bytes: i64,
+    pub path: String,
 }
 
 #[derive(Debug, Clone)]
 pub enum DictionaryOp {
-    Import(PathBuf),
+    Import { path: PathBuf, temp_id: i64 },
     Remove(i64),
     SetEnabled(i64, bool),
     Reorder(Vec<i64>),
@@ -128,6 +293,16 @@ struct Control {
     hwnd: SharedHwnd,
     id: u16,
     page: u8,
+    /// Full visual box of a single-line EDIT; the child window itself is
+    /// shortened and vertically centred inside it so native edit text sits in
+    /// the middle of the iced-style 30px field frame.
+    frame: Option<(i32, i32, i32, i32)>,
+}
+
+#[derive(Clone, Default)]
+struct ChoiceData {
+    items: Vec<String>,
+    selected: usize,
 }
 
 struct State {
@@ -137,8 +312,39 @@ struct State {
     operations: Vec<DictionaryOp>,
     values: SettingsValues,
     active_page: u8,
-    done: bool,
-    saved: bool,
+    selected_lang: Option<String>,
+    online_selected: Option<usize>,
+    choices: BTreeMap<u16, ChoiceData>,
+    hover_control: Option<u16>,
+    hover_list_row: Option<(u16, usize)>,
+    focused_edit: Option<u16>,
+    preview: Option<Box<dyn Fn(PreviewRequest)>>,
+    japanese: Option<Box<dyn Fn(HWND)>>,
+    ocr: Option<Box<dyn Fn(HWND)>>,
+    notify: Option<Box<dyn FnMut(SettingsResult)>>,
+    dark: bool,
+    hover_nav: Option<u8>,
+    emit_pending: bool,
+    font: HFONT,
+    card_brush: HBRUSH,
+    input_brush: HBRUSH,
+}
+
+static CURRENT_DARK: AtomicBool = AtomicBool::new(false);
+
+/// Theme used by the settings-owned detail dialogs (Sudachi / OCR).
+pub fn settings_dark() -> bool {
+    CURRENT_DARK.load(Ordering::Relaxed)
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.card_brush.is_null() { DeleteObject(self.card_brush as HGDIOBJ); }
+            if !self.input_brush.is_null() { DeleteObject(self.input_brush as HGDIOBJ); }
+            if !self.font.is_null() { DeleteObject(self.font as HGDIOBJ); }
+        }
+    }
 }
 
 const GWLP_USERDATA: i32 = -21;
@@ -158,14 +364,28 @@ fn control(state: &State, id: u16) -> HWND {
     state.controls.iter().find(|c| c.id == id).map(|c| c.hwnd.0).unwrap_or(ptr::null_mut())
 }
 
-/// Show the modal settings window and return the user's choices.
-pub fn show_settings(parent: HWND, values: SettingsValues, rows: Vec<DictRow>) -> Result<SettingsResult> {
+/// Show or focus the non-modal settings window. Callbacks publish change
+/// messages to the host instead of running business logic inside this window
+/// procedure, mirroring iced's message -> update -> view loop.
+pub fn show_settings(
+    parent: HWND,
+    values: SettingsValues,
+    rows: Vec<DictRow>,
+    preview: Option<Box<dyn Fn(PreviewRequest)>>,
+    japanese: Option<Box<dyn Fn(HWND)>>,
+    ocr: Option<Box<dyn Fn(HWND)>>,
+    notify: Option<Box<dyn FnMut(SettingsResult)>>,
+) -> Result<()> {
+    let existing = SETTINGS_HWND.load(Ordering::Acquire) as HWND;
+    if !existing.is_null() && unsafe { IsWindow(existing) } != 0 {
+        unsafe {
+            ShowWindow(existing, SW_SHOW);
+            BringWindowToTop(existing);
+            SetForegroundWindow(existing);
+        }
+        return Ok(());
+    }
     let _ = DPI.set(crate::dpi::for_window(parent));
-    let icc = INITCOMMONCONTROLSEX {
-        dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-        dwICC: ICC_TAB_CLASSES,
-    };
-    unsafe { InitCommonControlsEx(&icc) };
     let instance = unsafe { GetModuleHandleW(ptr::null()) };
     register_class(instance)?;
     let title = wide(strings().settings_title);
@@ -173,15 +393,25 @@ pub fn show_settings(parent: HWND, values: SettingsValues, rows: Vec<DictRow>) -
     let hwnd = unsafe {
         CreateWindowExW(
             0, class.as_ptr(), title.as_ptr(),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-            CW_USEDEFAULT, CW_USEDEFAULT, s(720), s(560),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+            CW_USEDEFAULT, CW_USEDEFAULT, s(940), s(660),
             parent, ptr::null_mut(), instance, ptr::null(),
         )
     };
-    if hwnd.is_null() { return Err(crate::Error::Win32("CreateWindowExW(settings) failed")); }
+    if hwnd.is_null() {
+        let err = unsafe { GetLastError() };
+        tracing::warn!(err, class = CLASS, "CreateWindowExW(settings) failed");
+        return Err(crate::Error::Win32("CreateWindowExW(settings) failed"));
+    }
     center(parent, hwnd);
-    let font = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
+    let dark = Theme::from_mode(&values.theme_mode).is_dark();
+    let font = create_ui_font();
     let controls = create_controls(hwnd, instance, font, &values, &rows);
+    let selected_lang = {
+        let engine = values.tts_selected_engine.clone();
+        values.tts_languages.get(&engine).and_then(|l| l.first().cloned())
+    };
+    let online_selected = (!values.online_engines.is_empty()).then_some(0);
     let state = Box::into_raw(Box::new(State {
         window: SharedHwnd(hwnd),
         controls,
@@ -189,60 +419,62 @@ pub fn show_settings(parent: HWND, values: SettingsValues, rows: Vec<DictRow>) -
         operations: Vec::new(),
         values,
         active_page: 0,
-        done: false,
-        saved: false,
+        selected_lang,
+        online_selected,
+        choices: BTreeMap::new(),
+        hover_control: None,
+        hover_list_row: None,
+        focused_edit: None,
+        preview,
+        japanese,
+        ocr,
+        notify,
+        dark,
+        hover_nav: None,
+        emit_pending: false,
+        font,
+        card_brush: create_brush(Palette::new(dark).card_bg),
+        input_brush: create_brush(Palette::new(dark).input_bg),
     }));
     unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize) };
+    SETTINGS_HWND.store(hwnd as isize, Ordering::Release);
+    CURRENT_DARK.store(dark, Ordering::Relaxed);
+    init_pickers(hwnd);
+    refresh_tts_engine_list(hwnd);
+    refresh_tts_langs(hwnd);
+    load_tts_fields(hwnd);
+    refresh_online_list(hwnd);
+    load_online_fields(hwnd);
     apply_page(hwnd, 0);
     unsafe {
-        EnableWindow(parent, 0);
         ShowWindow(hwnd, SW_SHOW);
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+        SetFocus(hwnd);
+        SetTimer(hwnd, TIMER_HOVER, 40, None);
     }
-    let mut msg: MSG = unsafe { std::mem::zeroed() };
-    loop {
-        let ret = unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) };
-        if ret <= 0 { break; }
-        unsafe {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        if with_state(hwnd, |st| st.done).unwrap_or(true) { break; }
-    }
-    // Take ownership back before destroying the window so WM_NCDESTROY
-    // cannot free the state we still need to read the result from.
-    let owned = unsafe {
-        let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
-        if !p.is_null() {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            Some(Box::from_raw(p))
-        } else {
-            None
-        }
-    };
-    unsafe {
-        DestroyWindow(hwnd);
-        EnableWindow(parent, 1);
-        SetForegroundWindow(parent);
-    }
-    let state = owned.unwrap_or_else(|| Box::new(State {
-        window: SharedHwnd(ptr::null_mut()),
-        controls: Vec::new(),
-        rows: Vec::new(),
-        operations: Vec::new(),
-        values: defaults(),
-        active_page: 0,
-        done: true,
-        saved: false,
-    }));
-    Ok(SettingsResult { saved: state.saved, values: state.values, operations: state.operations })
+    Ok(())
 }
 
 fn defaults() -> SettingsValues {
     SettingsValues {
-        double_click_window_ms: 500, zoom_percent: 100, renderer_idle_timeout_seconds: 300,
-        warm_up_renderer: true, proxy: String::new(), anki_endpoint: String::new(),
-        anki_deck: String::new(), anki_model: String::new(), anki_enabled: false,
-        volume_percent: 100, auto_pronounce: true, online_engine_enabled: true,
+        double_click_window_ms: 500, zoom_percent: 100, autostart: true,
+        renderer_idle_timeout_seconds: 300,
+        warm_up_renderer: true, theme_mode: "system".into(),
+        quick_hotkey: "Ctrl+Ctrl+C".into(), main_hotkey: "Ctrl+Alt+Q".into(),
+        ocr_hotkey: "Ctrl+Shift+Q".into(),
+        proxy: String::new(), anki_endpoint: String::new(),
+        anki_deck: String::new(), anki_model: String::new(), anki_tags: String::new(),
+        anki_show_phonetic_on_front: true, anki_show_sentence_on_front: false,
+        anki_speak_on_front: false, anki_font_size: "MEDIUM".into(), anki_enabled: false,
+        volume_percent: 100, auto_pronounce: true,
+        tts_engine_order: vec!["local".into(), "microsoft".into(), "baidu".into()],
+        tts_enabled_engines: vec!["local".into()], tts_selected_engine: "local".into(),
+        tts_local_engine: String::new(), tts_local_engine_label: String::new(),
+        tts_baidu_api_key: String::new(), tts_baidu_secret_key: String::new(),
+        tts_baidu_per: 4119, tts_languages: BTreeMap::new(), tts_rate: BTreeMap::new(),
+        tts_pitch: BTreeMap::new(), local_voices: Vec::new(), language_catalog: Vec::new(),
+        online_engines: Vec::new(), online_templates: Vec::new(),
     }
 }
 
@@ -255,7 +487,7 @@ fn register_class(instance: HINSTANCE) -> Result<()> {
         cbClsExtra: 0, cbWndExtra: 0, hInstance: instance,
         hIcon: crate::icon::app_icon(),
         hCursor: unsafe { LoadCursorW(ptr::null_mut(), IDC_ARROW) },
-        hbrBackground: (COLOR_BTNFACE as usize + 1) as HBRUSH,
+        hbrBackground: ptr::null_mut(),
         lpszMenuName: ptr::null(),
         lpszClassName: class.as_ptr(),
         hIconSm: crate::icon::app_icon(),
@@ -285,125 +517,392 @@ macro_rules! add {
     ($out:expr, $parent:expr, $instance:expr, $font:expr, $class:expr, $text:expr, $style:expr, $id:expr, $page:expr, $x:expr, $y:expr, $w:expr, $h:expr) => {{
         let text = wide($text);
         let cls = wide($class);
+        let style_v: u32 = $style;
+        let cx = s($x - 20 + CONTENT_DX);
+        let cy = s($y - 48 + CONTENT_DY);
+        let cw = s($w);
+        let ch = s($h);
+        let single_edit = ($class).eq_ignore_ascii_case("EDIT")
+            && (style_v & ES_MULTILINE as u32) == 0;
+        let (wy, wh, frame) = if single_edit {
+            let text_h = single_line_edit_height($font);
+            (cy + ((ch - text_h) / 2).max(0), text_h, Some((cx, cy, cx + cw, cy + ch)))
+        } else {
+            (cy, ch, None)
+        };
         let h = unsafe {
-            CreateWindowExW(0, cls.as_ptr(), text.as_ptr(), $style,
-                s($x), s($y), s($w), s($h),
+            CreateWindowExW(0, cls.as_ptr(), text.as_ptr(), style_v,
+                cx, wy, cw, wh,
                 $parent, $id as isize as HMENU, $instance, ptr::null())
         };
         if !h.is_null() {
             unsafe { SendMessageW(h, WM_SETFONT, $font as usize, 1) };
-            $out.push(Control { hwnd: SharedHwnd(h), id: $id, page: $page });
+            $out.push(Control { hwnd: SharedHwnd(h), id: $id, page: $page, frame });
         }
     }};
 }
 
-fn create_tabs(out: &mut Vec<Control>, parent: HWND, instance: HINSTANCE, font: HGDIOBJ) {
-    let empty = wide("");
-    let hwnd = unsafe {
-        CreateWindowExW(
-            0, WC_TABCONTROLW, empty.as_ptr(),
-            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_TABSTOP,
-            s(12), s(12), s(696), s(440),
-            parent, ID_TABS as isize as HMENU, instance, ptr::null(),
-        )
-    };
-    if hwnd.is_null() { return; }
-    unsafe { SendMessageW(hwnd, WM_SETFONT, font as usize, 1) };
-    out.push(Control { hwnd: SharedHwnd(hwnd), id: ID_TABS, page: 0 });
-    let t = strings();
-    for (index, title) in [
-        t.tab_dictionaries, t.tab_general, t.tab_popup,
-        t.tab_audio, t.tab_network, t.tab_anki,
-    ].iter().enumerate() {
-        let mut text = wide(title);
-        let item = TCITEMW {
-            mask: TCIF_TEXT,
-            pszText: text.as_mut_ptr(),
-            ..Default::default()
-        };
-        unsafe { SendMessageW(hwnd, TCM_INSERTITEMW, index, &item as *const _ as isize) };
+fn single_line_edit_height(font: HGDIOBJ) -> i32 {
+    unsafe {
+        let dc = GetDC(ptr::null_mut());
+        if dc.is_null() { return s(18); }
+        let old = SelectObject(dc, font);
+        let mut tm: TEXTMETRICW = std::mem::zeroed();
+        let ok = GetTextMetricsW(dc, &mut tm);
+        SelectObject(dc, old);
+        ReleaseDC(ptr::null_mut(), dc);
+        if ok != 0 { tm.tmHeight + s(2) } else { s(18) }
     }
 }
 
-/// Tab content coordinates are measured from the settings window's client
-/// origin; the tab control's display area starts just below the tab strip.
+fn create_ui_font() -> HFONT {
+    let face = wide("Segoe UI");
+    unsafe {
+        CreateFontW(
+            -s(13), 0, 0, 0, FW_NORMAL as i32, 0, 0, 0,
+            DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32,
+            (DEFAULT_PITCH | FF_DONTCARE) as u32, face.as_ptr(),
+        )
+    }
+}
+
+fn create_brush(color: COLORREF) -> HBRUSH {
+    unsafe { CreateSolidBrush(color) }
+}
+
+fn page_title(index: u8) -> &'static str {
+    let t = strings();
+    match index {
+        0 => t.tab_dictionaries,
+        1 => t.tab_general,
+        2 => t.tab_audio,
+        3 => t.tab_network,
+        4 => t.tab_anki,
+        _ => t.tab_language,
+    }
+}
+
+fn page_subtitle() -> &'static str {
+    if strings().lang == Lang::ZhCn { "修改会立即生效" } else { "Changes are applied immediately" }
+}
+
+/// Paint helpers shared by the custom shell and owner-drawn controls.
+unsafe fn gdi_round_rect(hdc: HDC, l: i32, t: i32, r: i32, b: i32, rad: i32, fill: Option<COLORREF>, stroke: Option<(i32, COLORREF)>) {
+    unsafe { ui::round_rect(hdc, l, t, r, b, rad, fill, stroke) }
+}
+
+unsafe fn gdi_text(hdc: HDC, text: &str, rc: RECT, color: COLORREF, font: HFONT, flags: u32) {
+    unsafe { ui::draw_text(hdc, text, rc, color, font, flags) }
+}
+
+fn picker(out: &mut Vec<Control>, parent: HWND, instance: HINSTANCE, font: HGDIOBJ,
+          id: u16, page: u8, x: i32, y: i32, w: i32, h: i32) {
+    add!(out, parent, instance, font, "BUTTON", "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP, id, page, x, y, w, h);
+}
+
+fn button(out: &mut Vec<Control>, parent: HWND, instance: HINSTANCE, font: HGDIOBJ,
+          id: u16, text: &str, page: u8, x: i32, y: i32, w: i32, h: i32) {
+    add!(out, parent, instance, font, "BUTTON", text,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP, id, page, x, y, w, h);
+}
+
 fn create_controls(
     parent: HWND, instance: HINSTANCE, font: HGDIOBJ,
     values: &SettingsValues, rows: &[DictRow],
 ) -> Vec<Control> {
     let mut out = Vec::new();
-    let child = WS_CHILD | WS_VISIBLE | WS_TABSTOP;
-    let group = WS_CHILD | WS_VISIBLE | BS_GROUPBOX_U;
     let t = strings();
-    create_tabs(&mut out, parent, instance, font);
+    let edit_style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL_U;
 
-    // Page 1: dictionaries (list + operations).
-    add!(out, parent, instance, font, "BUTTON", t.group_dictionaries, group, 0, PAGE_DICT, 20, 48, 680, 392);
+    // Page 1: dictionaries (rows carry their own switch; no separate toggle button).
     add!(out, parent, instance, font, "LISTBOX", "",
-        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | LBS_NOTIFY_U | LBS_HASSTRINGS_U | WS_TABSTOP,
-        ID_LIST, PAGE_DICT, 32, 72, 440, 344);
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY_U | LBS_HASSTRINGS_U
+            | (LBS_OWNERDRAWFIXED as u32) | WS_TABSTOP,
+        ID_LIST, PAGE_DICT, 32, 72, 460, 450);
     for (i, (id, text)) in [
-        (ID_IMPORT, t.btn_import), (ID_REMOVE, t.btn_remove), (ID_TOGGLE, t.btn_toggle),
-        (ID_UP, t.btn_up), (ID_DOWN, t.btn_down),
+        (ID_IMPORT, t.btn_import), (ID_REMOVE, t.btn_remove),
+        (ID_UP, t.btn_up), (ID_DOWN, t.btn_down), (ID_DICT_DETAILS, t.btn_details),
     ].iter().enumerate() {
-        add!(out, parent, instance, font, "BUTTON", text, child, *id, PAGE_DICT, 490, 76 + 42 * i as i32, 190, 32);
+        button(&mut out, parent, instance, font, *id, text, PAGE_DICT, 508, 72 + 42 * i as i32, 196, 32);
     }
 
-    // Page 2: general behavior, one label/field pair per row.
-    add!(out, parent, instance, font, "BUTTON", t.group_general, group, 0, PAGE_GENERAL, 20, 48, 680, 392);
-    label(&mut out, parent, instance, font, t.lbl_dblclick, PAGE_GENERAL, 36, 82, 300, 22);
-    edit(&mut out, parent, instance, font, ID_DBLCLICK, &values.double_click_window_ms.to_string(), PAGE_GENERAL, 360, 78, 110, 26);
-    label(&mut out, parent, instance, font, t.lbl_zoom, PAGE_GENERAL, 36, 128, 300, 22);
-    edit(&mut out, parent, instance, font, ID_ZOOM, &values.zoom_percent.to_string(), PAGE_GENERAL, 360, 124, 110, 26);
-    label(&mut out, parent, instance, font, t.lbl_idle, PAGE_GENERAL, 36, 174, 300, 22);
-    edit(&mut out, parent, instance, font, ID_IDLE, &values.renderer_idle_timeout_seconds.to_string(), PAGE_GENERAL, 360, 170, 110, 26);
-    check(&mut out, parent, instance, font, ID_WARMUP, t.chk_warmup, values.warm_up_renderer, PAGE_GENERAL, 36, 220, 300, 24);
+    // Page 2: general behavior.
+    label(&mut out, parent, instance, font, t.lbl_dblclick, PAGE_GENERAL, 36, 72, 310, 24);
+    add!(out, parent, instance, font, "EDIT", &values.double_click_window_ms.to_string(), edit_style, ID_DBLCLICK, PAGE_GENERAL, 380, 68, 120, 30);
+    label(&mut out, parent, instance, font, t.lbl_zoom, PAGE_GENERAL, 36, 114, 310, 24);
+    add!(out, parent, instance, font, "EDIT", &values.zoom_percent.to_string(), edit_style, ID_ZOOM, PAGE_GENERAL, 380, 110, 120, 30);
+    label(&mut out, parent, instance, font, t.lbl_idle, PAGE_GENERAL, 36, 156, 310, 24);
+    add!(out, parent, instance, font, "EDIT", &values.renderer_idle_timeout_seconds.to_string(), edit_style, ID_IDLE, PAGE_GENERAL, 380, 152, 120, 30);
+    check(&mut out, parent, instance, font, ID_WARMUP, t.chk_warmup, values.warm_up_renderer, PAGE_GENERAL, 36, 202, 668, 24);
+    check(&mut out, parent, instance, font, ID_AUTOSTART, t.chk_autostart, values.autostart, PAGE_GENERAL, 36, 238, 668, 24);
+    label(&mut out, parent, instance, font, t.lbl_theme, PAGE_GENERAL, 36, 294, 300, 24);
+    picker(&mut out, parent, instance, font, ID_THEME, PAGE_GENERAL, 480, 290, 224, 30);
+    label(&mut out, parent, instance, font, t.lbl_quick_hotkey, PAGE_GENERAL, 36, 330, 330, 24);
+    add!(out, parent, instance, font, "EDIT", &values.quick_hotkey, edit_style, ID_QUICK_HOTKEY, PAGE_GENERAL, 400, 326, 180, 30);
+    button(&mut out, parent, instance, font, ID_QUICK_BIND, t.btn_bind_hotkey, PAGE_GENERAL, 590, 326, 114, 30);
+    label(&mut out, parent, instance, font, t.lbl_main_hotkey, PAGE_GENERAL, 36, 372, 330, 24);
+    add!(out, parent, instance, font, "EDIT", &values.main_hotkey, edit_style, ID_MAIN_HOTKEY, PAGE_GENERAL, 400, 368, 180, 30);
+    button(&mut out, parent, instance, font, ID_MAIN_BIND, t.btn_bind_hotkey, PAGE_GENERAL, 590, 368, 114, 30);
+    label(&mut out, parent, instance, font, t.lbl_ocr_hotkey, PAGE_GENERAL, 36, 414, 330, 24);
+    add!(out, parent, instance, font, "EDIT", &values.ocr_hotkey, edit_style, ID_OCR_HOTKEY, PAGE_GENERAL, 400, 410, 180, 30);
+    button(&mut out, parent, instance, font, ID_OCR_BIND, t.btn_bind_hotkey, PAGE_GENERAL, 590, 410, 114, 30);
 
-    // Page 3: popup behavior (documentation of the mouse-leave / pin policy).
-    add!(out, parent, instance, font, "BUTTON", t.group_popup, group, 0, PAGE_POPUP, 20, 48, 680, 392);
-    label(&mut out, parent, instance, font, t.popup_hint_hide, PAGE_POPUP, 36, 88, 640, 24);
-    label(&mut out, parent, instance, font, t.popup_hint_pin, PAGE_POPUP, 36, 124, 640, 24);
+    // Page 4: audio / TTS. Engine-specific fields are hidden unless that engine
+    // is selected (Android TtsSettingsActivity shows localEngineRow only for
+    // Local, baiduKeysRow only for Baidu, nothing for Microsoft).
+    check(&mut out, parent, instance, font, ID_AUTO_PRONOUNCE, t.chk_auto_pronounce, values.auto_pronounce, PAGE_AUDIO, 36, 72, 668, 24);
+    label(&mut out, parent, instance, font, t.lbl_volume, PAGE_AUDIO, 36, 108, 80, 24);
+    add!(out, parent, instance, font, "EDIT", &values.volume_percent.to_string(), edit_style, ID_VOLUME, PAGE_AUDIO, 122, 104, 72, 30);
 
-    // Page 4: audio.
-    add!(out, parent, instance, font, "BUTTON", t.group_audio, group, 0, PAGE_AUDIO, 20, 48, 680, 392);
-    check(&mut out, parent, instance, font, ID_AUTO_PRONOUNCE, t.chk_auto_pronounce, values.auto_pronounce, PAGE_AUDIO, 36, 88, 320, 24);
-    label(&mut out, parent, instance, font, t.lbl_volume, PAGE_AUDIO, 36, 132, 300, 22);
-    edit(&mut out, parent, instance, font, ID_VOLUME, &values.volume_percent.to_string(), PAGE_AUDIO, 360, 128, 110, 26);
+    label(&mut out, parent, instance, font, t.lbl_tts_engines, PAGE_AUDIO, 36, 146, 360, 22);
+    list(&mut out, parent, instance, font, ID_TTS_ENGINE_LIST, PAGE_AUDIO, 36, 168, 340, 138);
+    button(&mut out, parent, instance, font, ID_TTS_ENGINE_UP, t.btn_up, PAGE_AUDIO, 36, 314, 166, 30);
+    button(&mut out, parent, instance, font, ID_TTS_ENGINE_DOWN, t.btn_down, PAGE_AUDIO, 210, 314, 166, 30);
 
-    // Page 5: network.
-    add!(out, parent, instance, font, "BUTTON", t.group_network, group, 0, PAGE_NETWORK, 20, 48, 680, 392);
-    label(&mut out, parent, instance, font, t.lbl_proxy, PAGE_NETWORK, 36, 88, 200, 22);
-    edit(&mut out, parent, instance, font, ID_PROXY, &values.proxy, PAGE_NETWORK, 36, 116, 620, 26);
-    check(&mut out, parent, instance, font, ID_ONLINE_ENGINE, t.chk_online_engine,
-        values.online_engine_enabled, PAGE_NETWORK, 36, 166, 620, 24);
+    // Local engine panel.
+    add!(out, parent, instance, font, "STATIC", t.lbl_local_voice, WS_CHILD | WS_VISIBLE,
+        ID_TTS_LOCAL_LABEL, PAGE_AUDIO, 36, 358, 90, 24);
+    picker(&mut out, parent, instance, font, ID_TTS_LOCAL_VOICE, PAGE_AUDIO, 132, 354, 244, 30);
+    // Baidu panel.
+    add!(out, parent, instance, font, "STATIC", t.lbl_baidu_key, WS_CHILD | WS_VISIBLE,
+        ID_TTS_BAIDU_KEY_LABEL, PAGE_AUDIO, 36, 356, 90, 24);
+    add!(out, parent, instance, font, "EDIT", &values.tts_baidu_api_key, edit_style,
+        ID_TTS_BAIDU_KEY, PAGE_AUDIO, 132, 352, 244, 30);
+    add!(out, parent, instance, font, "STATIC", t.lbl_baidu_secret, WS_CHILD | WS_VISIBLE,
+        ID_TTS_BAIDU_SECRET_LABEL, PAGE_AUDIO, 36, 394, 90, 24);
+    add!(out, parent, instance, font, "EDIT", &values.tts_baidu_secret_key, edit_style,
+        ID_TTS_BAIDU_SECRET, PAGE_AUDIO, 132, 390, 244, 30);
+    add!(out, parent, instance, font, "STATIC", t.lbl_baidu_per, WS_CHILD | WS_VISIBLE,
+        ID_TTS_BAIDU_PER_LABEL, PAGE_AUDIO, 36, 432, 90, 24);
+    add!(out, parent, instance, font, "EDIT", &values.tts_baidu_per.to_string(), edit_style,
+        ID_TTS_BAIDU_PER, PAGE_AUDIO, 132, 428, 100, 30);
+    // Microsoft panel.
+    add!(out, parent, instance, font, "STATIC", t.tts_no_extra_config, WS_CHILD | WS_VISIBLE,
+        ID_TTS_EXTRA_HINT, PAGE_AUDIO, 36, 356, 340, 24);
 
-    // Page 6: AnkiConnect.
-    add!(out, parent, instance, font, "BUTTON", t.group_anki, group, 0, PAGE_ANKI, 20, 48, 680, 392);
-    check(&mut out, parent, instance, font, ID_ANKI_ENABLED, t.chk_enable_anki, values.anki_enabled, PAGE_ANKI, 36, 82, 320, 24);
-    label(&mut out, parent, instance, font, t.lbl_anki_endpoint, PAGE_ANKI, 36, 128, 300, 22);
-    edit(&mut out, parent, instance, font, ID_ANKI_ENDPOINT, &values.anki_endpoint, PAGE_ANKI, 36, 154, 620, 26);
-    label(&mut out, parent, instance, font, t.lbl_anki_deck, PAGE_ANKI, 36, 200, 300, 22);
-    edit(&mut out, parent, instance, font, ID_ANKI_DECK, &values.anki_deck, PAGE_ANKI, 36, 226, 300, 26);
-    label(&mut out, parent, instance, font, t.lbl_anki_model, PAGE_ANKI, 360, 200, 300, 22);
-    edit(&mut out, parent, instance, font, ID_ANKI_MODEL, &values.anki_model, PAGE_ANKI, 360, 226, 296, 26);
+    // Right column: per-engine language list and tuning.
+    label(&mut out, parent, instance, font, t.lbl_tts_languages, PAGE_AUDIO, 404, 146, 300, 22);
+    list(&mut out, parent, instance, font, ID_TTS_LANG_LIST, PAGE_AUDIO, 404, 168, 300, 104);
+    picker(&mut out, parent, instance, font, ID_TTS_LANG_ADD_PICK, PAGE_AUDIO, 404, 282, 124, 30);
+    button(&mut out, parent, instance, font, ID_TTS_LANG_ADD, t.btn_add, PAGE_AUDIO, 534, 282, 56, 30);
+    button(&mut out, parent, instance, font, ID_TTS_LANG_REMOVE, t.btn_remove, PAGE_AUDIO, 596, 282, 56, 30);
+    label(&mut out, parent, instance, font, t.lbl_rate, PAGE_AUDIO, 404, 326, 44, 24);
+    add!(out, parent, instance, font, "EDIT", "1.0", edit_style, ID_TTS_RATE, PAGE_AUDIO, 452, 322, 64, 30);
+    label(&mut out, parent, instance, font, t.lbl_pitch, PAGE_AUDIO, 524, 326, 44, 24);
+    add!(out, parent, instance, font, "EDIT", "1.0", edit_style, ID_TTS_PITCH, PAGE_AUDIO, 572, 322, 64, 30);
+    button(&mut out, parent, instance, font, ID_TTS_PREVIEW, t.btn_preview, PAGE_AUDIO, 648, 322, 56, 30);
+    label(&mut out, parent, instance, font, t.hint_tts_scale, PAGE_AUDIO, 404, 360, 300, 44);
 
-    // Always-visible button row, outside the tab control's display area.
-    add!(out, parent, instance, font, "BUTTON", t.btn_save, child, ID_SAVE, 0, 470, 478, 110, 32);
-    add!(out, parent, instance, font, "BUTTON", t.btn_cancel, child, ID_CANCEL, 0, 590, 478, 110, 32);
+    // Page 5: network + online translation engines.
+    label(&mut out, parent, instance, font, t.lbl_proxy, PAGE_NETWORK, 36, 72, 180, 22);
+    add!(out, parent, instance, font, "EDIT", &values.proxy, edit_style, ID_PROXY, PAGE_NETWORK, 36, 96, 668, 30);
+    label(&mut out, parent, instance, font, t.lbl_online_engines, PAGE_NETWORK, 36, 138, 620, 22);
+    list(&mut out, parent, instance, font, ID_ONLINE_LIST, PAGE_NETWORK, 36, 162, 236, 356);
+    for (i, (id, text)) in [
+        (ID_ONLINE_UP, t.btn_up), (ID_ONLINE_DOWN, t.btn_down),
+        (ID_ONLINE_ADD_INDEX, t.btn_add_index), (ID_ONLINE_ADD_DEEPSEEK, t.btn_add_deepseek),
+        (ID_ONLINE_REMOVE, t.btn_remove),
+    ].iter().enumerate() {
+        button(&mut out, parent, instance, font, *id, text, PAGE_NETWORK, 282, 162 + 38 * i as i32, 110, 30);
+    }
+    label(&mut out, parent, instance, font, t.lbl_online_name, PAGE_NETWORK, 408, 166, 64, 24);
+    add!(out, parent, instance, font, "EDIT", "", edit_style, ID_ONLINE_NAME, PAGE_NETWORK, 478, 162, 226, 30);
+    label(&mut out, parent, instance, font, t.lbl_online_api_base, PAGE_NETWORK, 408, 202, 64, 24);
+    add!(out, parent, instance, font, "EDIT", "", edit_style, ID_ONLINE_API_BASE, PAGE_NETWORK, 478, 198, 226, 30);
+    label(&mut out, parent, instance, font, t.lbl_online_api_key, PAGE_NETWORK, 408, 238, 64, 24);
+    add!(out, parent, instance, font, "EDIT", "", edit_style, ID_ONLINE_API_KEY, PAGE_NETWORK, 478, 234, 226, 30);
+    label(&mut out, parent, instance, font, t.lbl_online_model, PAGE_NETWORK, 408, 274, 64, 24);
+    add!(out, parent, instance, font, "EDIT", "", edit_style, ID_ONLINE_MODEL, PAGE_NETWORK, 478, 270, 190, 30);
+    picker(&mut out, parent, instance, font, ID_ONLINE_MODEL_PICK, PAGE_NETWORK, 672, 270, 32, 30);
+    label(&mut out, parent, instance, font, t.lbl_online_temp, PAGE_NETWORK, 408, 310, 56, 24);
+    add!(out, parent, instance, font, "EDIT", "0.3", edit_style, ID_ONLINE_TEMP, PAGE_NETWORK, 466, 306, 62, 30);
+    label(&mut out, parent, instance, font, t.lbl_online_max_tokens, PAGE_NETWORK, 550, 310, 92, 24);
+    add!(out, parent, instance, font, "EDIT", "512", edit_style, ID_ONLINE_MAX_TOKENS, PAGE_NETWORK, 644, 306, 60, 30);
+    label(&mut out, parent, instance, font, t.lbl_online_prompt, PAGE_NETWORK, 408, 344, 120, 24);
+    add!(out, parent, instance, font, "EDIT", "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE as u32 | ES_AUTOVSCROLL_U | ES_WANTRETURN,
+        ID_ONLINE_PROMPT, PAGE_NETWORK, 408, 368, 296, 150);
+
+    // Page 6: AnkiConnect + card style.
+    check(&mut out, parent, instance, font, ID_ANKI_ENABLED, t.chk_enable_anki, values.anki_enabled, PAGE_ANKI, 36, 72, 668, 24);
+    label(&mut out, parent, instance, font, t.lbl_anki_endpoint, PAGE_ANKI, 36, 110, 300, 20);
+    add!(out, parent, instance, font, "EDIT", &values.anki_endpoint, edit_style, ID_ANKI_ENDPOINT, PAGE_ANKI, 36, 138, 668, 30);
+    label(&mut out, parent, instance, font, t.lbl_anki_deck, PAGE_ANKI, 36, 182, 300, 20);
+    add!(out, parent, instance, font, "EDIT", &values.anki_deck, edit_style, ID_ANKI_DECK, PAGE_ANKI, 36, 210, 320, 30);
+    label(&mut out, parent, instance, font, t.lbl_anki_model, PAGE_ANKI, 392, 182, 300, 20);
+    add!(out, parent, instance, font, "EDIT", &values.anki_model, edit_style, ID_ANKI_MODEL, PAGE_ANKI, 392, 210, 312, 30);
+    label(&mut out, parent, instance, font, t.lbl_anki_tags, PAGE_ANKI, 36, 254, 300, 20);
+    add!(out, parent, instance, font, "EDIT", &values.anki_tags, edit_style, ID_ANKI_TAGS, PAGE_ANKI, 36, 282, 668, 30);
+    label(&mut out, parent, instance, font, t.lbl_anki_style, PAGE_ANKI, 36, 326, 200, 20);
+    check(&mut out, parent, instance, font, ID_ANKI_PHONETIC, t.chk_anki_phonetic, values.anki_show_phonetic_on_front, PAGE_ANKI, 36, 350, 668, 24);
+    check(&mut out, parent, instance, font, ID_ANKI_SENTENCE, t.chk_anki_sentence, values.anki_show_sentence_on_front, PAGE_ANKI, 36, 386, 668, 24);
+    check(&mut out, parent, instance, font, ID_ANKI_AUDIO, t.chk_anki_audio, values.anki_speak_on_front, PAGE_ANKI, 36, 422, 668, 24);
+    label(&mut out, parent, instance, font, t.lbl_anki_font_size, PAGE_ANKI, 36, 466, 140, 24);
+    picker(&mut out, parent, instance, font, ID_ANKI_FONT, PAGE_ANKI, 190, 462, 180, 30);
+
+    // Page 7: language settings entry cards.
+    button(&mut out, parent, instance, font, ID_LANGUAGE_JAPANESE,
+        &format!("{}\n{}", t.language_japanese, t.sudachi_dict_section), PAGE_LANGUAGE, 36, 72, 660, 56);
+    button(&mut out, parent, instance, font, ID_LANGUAGE_OCR,
+        &format!("{}\n{}", t.language_ocr, t.ocr_model_section), PAGE_LANGUAGE, 36, 132, 660, 56);
+
+    // Every BUTTON becomes an owner-drawn control so switches, pickers and
+    // action buttons all share the same iced-inspired states and hover logic.
+    for c in &out {
+        let h = c.hwnd.0;
+        let mut cls = [0u16; 32];
+        let n = unsafe { GetClassNameW(h, cls.as_mut_ptr(), cls.len() as i32) };
+        if n <= 0 { continue; }
+        if String::from_utf16_lossy(&cls[..n as usize]).eq_ignore_ascii_case("Button") {
+            let style = unsafe { GetWindowLongPtrW(h, GWL_STYLE) } as u32;
+            let new_style = (style & !(BS_TYPEMASK as u32)) | (BS_OWNERDRAW as u32);
+            unsafe { SetWindowLongPtrW(h, GWL_STYLE, new_style as isize) };
+        }
+        if is_field_frame_id(c.id) {
+            let mut rc: RECT = unsafe { std::mem::zeroed() };
+            unsafe { GetClientRect(h, &mut rc) };
+            let r = s(5) * 2;
+            unsafe {
+                let rgn = CreateRoundRectRgn(0, 0, rc.right + 1, rc.bottom + 1, r, r);
+                if !rgn.is_null() { SetWindowRgn(h, rgn, 1); }
+            }
+        }
+    }
 
     let list = out.iter().find(|c| c.id == ID_LIST).map(|c| c.hwnd.0).unwrap_or(ptr::null_mut());
     for row in rows { list_add(list, row); }
     out
 }
 
+fn control_id(controls: &[Control], id: u16) -> HWND {
+    controls.iter().find(|c| c.id == id).map(|c| c.hwnd.0).unwrap_or(ptr::null_mut())
+}
+
+fn anki_font_index(key: &str) -> usize {
+    match key.trim().to_ascii_uppercase().as_str() {
+        "SMALL" => 0,
+        "LARGE" => 2,
+        _ => 1,
+    }
+}
+
+fn fill_combo_static(combo: HWND, items: &[&str], selected: usize) {
+    if combo.is_null() { return; }
+    unsafe {
+        SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+        for item in items {
+            let text = wide(item);
+            SendMessageW(combo, CB_ADDSTRING, 0, text.as_ptr() as isize);
+        }
+        SendMessageW(combo, CB_SETCURSEL, selected, 0);
+    }
+}
+
 fn label(out: &mut Vec<Control>, parent: HWND, instance: HINSTANCE, font: HGDIOBJ,
          text: &str, page: u8, x: i32, y: i32, w: i32, h: i32) {
-    // SS_LEFT == 0 (SystemServices feature is not enabled for this crate).
     add!(out, parent, instance, font, "STATIC", text, WS_CHILD | WS_VISIBLE, 0, page, x, y, w, h);
 }
 fn edit(out: &mut Vec<Control>, parent: HWND, instance: HINSTANCE, font: HGDIOBJ,
         id: u16, text: &str, page: u8, x: i32, y: i32, w: i32, h: i32) {
-    add!(out, parent, instance, font, "EDIT", text, WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL_U, id, page, x, y, w, h);
+    add!(out, parent, instance, font, "EDIT", text, WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL_U, id, page, x, y, w, h);
+}
+fn list(out: &mut Vec<Control>, parent: HWND, instance: HINSTANCE, font: HGDIOBJ,
+        id: u16, page: u8, x: i32, y: i32, w: i32, h: i32) {
+    add!(out, parent, instance, font, "LISTBOX", "",
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY_U | LBS_HASSTRINGS_U
+            | (LBS_OWNERDRAWFIXED as u32) | WS_TABSTOP,
+        id, page, x, y, w, h);
+}
+
+fn init_pickers(hwnd: HWND) {
+    let t = strings();
+    let (theme_idx, font_idx) = with_state(hwnd, |st| {
+        let theme = match st.values.theme_mode.trim().to_ascii_lowercase().as_str() {
+            "light" => 1, "dark" => 2, _ => 0,
+        };
+        let font = anki_font_index(&st.values.anki_font_size);
+        (theme, font)
+    }).unwrap_or((0, 1));
+    set_picker(hwnd, ID_THEME, vec![t.theme_system.to_string(), t.theme_light.to_string(), t.theme_dark.to_string()], theme_idx);
+    set_picker(hwnd, ID_ANKI_FONT, vec![t.font_small.to_string(), t.font_medium.to_string(), t.font_large.to_string()], font_idx);
+}
+
+fn set_picker(hwnd: HWND, id: u16, items: Vec<String>, selected: usize) {
+    let sel = if items.is_empty() { 0 } else { selected.min(items.len() - 1) };
+    let label = if id == ID_ONLINE_MODEL_PICK {
+        String::new()
+    } else if items.is_empty() {
+        strings().tts_lang_none.to_string()
+    } else {
+        items.get(sel).cloned().unwrap_or_default()
+    };
+    with_state(hwnd, |st| {
+        st.choices.insert(id, ChoiceData { items, selected: sel });
+    });
+    let h = control_hwnd(hwnd, id);
+    if !h.is_null() {
+        let text = wide(&label);
+        unsafe { SetWindowTextW(h, text.as_ptr()); InvalidateRect(h, ptr::null(), 0); }
+    }
+}
+
+fn picker_index(hwnd: HWND, id: u16) -> usize {
+    with_state(hwnd, |st| st.choices.get(&id).map(|c| c.selected).unwrap_or(0)).unwrap_or(0)
+}
+
+fn picker_open(hwnd: HWND, id: u16) {
+    let data = with_state(hwnd, |st| st.choices.get(&id).cloned()).flatten();
+    let Some(data) = data else { return; };
+    if data.items.is_empty() { return; }
+    let h = control_hwnd(hwnd, id);
+    let enabled = unsafe { (GetWindowLongPtrW(h, GWL_STYLE) as u32 & WS_DISABLED) == 0 };
+    if h.is_null() || !enabled { return; }
+    let mut rc: RECT = unsafe { std::mem::zeroed() };
+    unsafe { GetWindowRect(h, &mut rc) };
+    let dark = with_state(hwnd, |st| st.dark).unwrap_or(false);
+    ui::open_picker(hwnd, id, rc, data.items, data.selected, dark);
+}
+
+fn picker_apply_result(hwnd: HWND, id: u16, index: usize) {
+    with_state(hwnd, |st| {
+        if let Some(data) = st.choices.get_mut(&id) {
+            if index < data.items.len() {
+                data.selected = index;
+            }
+        }
+    });
+    let current = with_state(hwnd, |st| st.choices.get(&id).and_then(|c| c.items.get(c.selected).cloned())).flatten();
+    if let Some(label) = current {
+        let h = control_hwnd(hwnd, id);
+        if !h.is_null() {
+            let text = wide(&label);
+            unsafe { SetWindowTextW(h, text.as_ptr()); InvalidateRect(h, ptr::null(), 0); }
+        }
+    }
+    match id {
+        ID_THEME | ID_ANKI_FONT => {
+            schedule_emit(hwnd);
+        }
+        ID_TTS_LOCAL_VOICE => {
+            flush_tts(hwnd);
+            refresh_tts_langs(hwnd);
+            load_tts_fields(hwnd);
+            update_tts_visibility(hwnd);
+            schedule_emit(hwnd);
+        }
+        ID_TTS_LANG_ADD_PICK => {}
+        ID_ONLINE_MODEL_PICK => {
+            let chosen = with_state(hwnd, |st| st.choices.get(&id).and_then(|c| c.items.get(c.selected).cloned())).flatten();
+            if let Some(model) = chosen {
+                set_text(hwnd, ID_ONLINE_MODEL, &model);
+                flush_online(hwnd);
+                schedule_emit(hwnd);
+            }
+        }
+        _ => {}
+    }
 }
 fn check(out: &mut Vec<Control>, parent: HWND, instance: HINSTANCE, font: HGDIOBJ,
          id: u16, text: &str, checked: bool, page: u8, x: i32, y: i32, w: i32, h: i32) {
@@ -419,19 +918,60 @@ fn check(out: &mut Vec<Control>, parent: HWND, instance: HINSTANCE, font: HGDIOB
 /// this window procedure, so snapshot the visibility first and release the
 /// state borrow before touching Win32.
 fn apply_page(hwnd: HWND, index: u8) {
+    let page = PAGE_ORDER.get(index as usize).copied().unwrap_or(PAGE_DICT);
     let snapshot: Vec<(HWND, bool)> = with_state(hwnd, |st| {
         st.active_page = index;
         st.controls.iter()
-            .map(|c| (c.hwnd.0, c.page == 0 || c.page == index + 1))
+            .map(|c| (c.hwnd.0, c.page == 0 || c.page == page))
             .collect()
     }).unwrap_or_default();
     for (h, visible) in snapshot {
         unsafe { ShowWindow(h, if visible { SW_SHOW } else { SW_HIDE }) };
     }
+    update_tts_visibility(hwnd);
+    unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+}
+
+fn switch_page(hwnd: HWND, index: u8) {
+    if index >= PAGE_ORDER.len() as u8 { return; }
+    apply_page(hwnd, index);
+    match index {
+        2 => { refresh_tts_engine_list(hwnd); refresh_tts_langs(hwnd); load_tts_fields(hwnd); update_tts_visibility(hwnd); }
+        3 => { refresh_online_list(hwnd); load_online_fields(hwnd); }
+        _ => {}
+    }
+}
+
+/// Engine-specific fields are shown only for the selected engine, matching
+/// Android's `updateDetailRows` (local engine row / Baidu keys / none for
+/// Microsoft) instead of graying out unrelated controls side by side.
+fn update_tts_visibility(hwnd: HWND) {
+    let Some((page, engine)) = with_state(hwnd, |st| (st.active_page, st.values.tts_selected_engine.clone())) else { return; };
+    if PAGE_ORDER.get(page as usize).copied() != Some(PAGE_AUDIO) { return; }
+    let local = engine == "local";
+    let baidu = engine == "baidu";
+    let ms = engine == "microsoft";
+    let pairs = [
+        (ID_TTS_LOCAL_LABEL, local),
+        (ID_TTS_LOCAL_VOICE, local),
+        (ID_TTS_BAIDU_KEY_LABEL, baidu),
+        (ID_TTS_BAIDU_KEY, baidu),
+        (ID_TTS_BAIDU_SECRET_LABEL, baidu),
+        (ID_TTS_BAIDU_SECRET, baidu),
+        (ID_TTS_BAIDU_PER_LABEL, baidu),
+        (ID_TTS_BAIDU_PER, baidu),
+        (ID_TTS_EXTRA_HINT, ms),
+    ];
+    for (id, visible) in pairs {
+        let h = control_hwnd(hwnd, id);
+        if !h.is_null() {
+            unsafe { ShowWindow(h, if visible { SW_SHOW } else { SW_HIDE }) };
+        }
+    }
 }
 
 fn list_label(row: &DictRow) -> String {
-    format!("{} {}", if row.enabled { "[x]" } else { "[ ]" }, row.name)
+    row.name.clone()
 }
 
 fn list_add(list: HWND, row: &DictRow) {
@@ -447,6 +987,7 @@ fn refresh_list(hwnd: HWND) {
     let list = control_hwnd(hwnd, ID_LIST);
     let labels: Vec<String> = with_state(hwnd, |s| s.rows.iter().map(|r| list_label(r)).collect())
         .unwrap_or_default();
+    UPDATING.store(true, Ordering::Relaxed);
     let selected = unsafe { SendMessageW(list, LB_GETCURSEL, 0, 0) } as i32;
     unsafe { SendMessageW(list, LB_RESETCONTENT, 0, 0) };
     for label in &labels {
@@ -456,14 +997,67 @@ fn refresh_list(hwnd: HWND) {
     if selected >= 0 && (selected as usize) < labels.len() {
         unsafe { SendMessageW(list, LB_SETCURSEL, selected as usize, 0) };
     }
+    UPDATING.store(false, Ordering::Relaxed);
+}
+
+fn fill_list(list: HWND, labels: &[String], selected: Option<usize>) {
+    if list.is_null() { return; }
+    UPDATING.store(true, Ordering::Relaxed);
+    unsafe { SendMessageW(list, LB_RESETCONTENT, 0, 0) };
+    for label in labels {
+        let text = wide(label);
+        unsafe { SendMessageW(list, LB_ADDSTRING, 0, text.as_ptr() as isize) };
+    }
+    if let Some(index) = selected {
+        if index < labels.len() {
+            unsafe { SendMessageW(list, LB_SETCURSEL, index, 0) };
+        }
+    }
+    UPDATING.store(false, Ordering::Relaxed);
+}
+
+fn list_selected(hwnd: HWND, id: u16) -> Option<usize> {
+    let index = unsafe { SendMessageW(control_hwnd(hwnd, id), LB_GETCURSEL, 0, 0) };
+    (index >= 0).then_some(index as usize)
+}
+
+fn combo_selected(hwnd: HWND, id: u16) -> isize {
+    unsafe { SendMessageW(control_hwnd(hwnd, id), CB_GETCURSEL, 0, 0) }
+}
+
+fn fill_combo(combo: HWND, items: &[String], selected: Option<usize>) {
+    if combo.is_null() { return; }
+    unsafe {
+        SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+        for item in items {
+            let text = wide(item);
+            SendMessageW(combo, CB_ADDSTRING, 0, text.as_ptr() as isize);
+        }
+        if let Some(index) = selected {
+            if index < items.len() {
+                SendMessageW(combo, CB_SETCURSEL, index, 0);
+            }
+        }
+    }
 }
 
 fn text_of(hwnd: HWND, id: u16) -> String {
     let control = control_hwnd(hwnd, id);
-    let mut buf = [0u16; 512];
+    if control.is_null() { return String::new(); }
+    let len = unsafe { GetWindowTextLengthW(control) }.max(0) as usize;
+    let mut buf = vec![0u16; len + 2];
     let n = unsafe { GetWindowTextW(control, buf.as_mut_ptr(), buf.len() as i32) };
     if n <= 0 { return String::new(); }
     String::from_utf16_lossy(&buf[..n as usize])
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+}
+
+fn set_text(hwnd: HWND, id: u16, text: &str) {
+    let control = control_hwnd(hwnd, id);
+    if control.is_null() { return; }
+    let value = wide(text);
+    unsafe { SetWindowTextW(control, value.as_ptr()) };
 }
 
 fn number_of(hwnd: HWND, id: u16) -> u32 { text_of(hwnd, id).trim().parse().unwrap_or(0) }
@@ -472,20 +1066,736 @@ fn checked(hwnd: HWND, id: u16) -> bool {
     unsafe { SendMessageW(control_hwnd(hwnd, id), BM_GETCHECK, 0, 0) == BST_CHECKED as isize }
 }
 
+fn fmt_num(v: f32) -> String {
+    if (v - 1.0).abs() < 0.001 { "1.0".to_string() } else { format!("{v:.2}") }
+}
+
+fn engine_title(key: &str) -> &'static str {
+    let t = strings();
+    match key {
+        "local" => t.tts_engine_local,
+        "microsoft" => t.tts_engine_microsoft,
+        "baidu" => t.tts_engine_baidu,
+        _ => t.tts_engine_local,
+    }
+}
+
+fn normalize_engine_key(key: &str) -> String {
+    match key {
+        "local" | "microsoft" | "baidu" => key.to_string(),
+        _ => "local".to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TTS engine page
+// ---------------------------------------------------------------------------
+
+fn tts_engine_meta(values: &SettingsValues, key: &str) -> String {
+    let t = strings();
+    match key {
+        "local" => {
+            if values.tts_local_engine_label.trim().is_empty() {
+                t.tts_voice_default.to_string()
+            } else {
+                values.tts_local_engine_label.clone()
+            }
+        }
+        "microsoft" => t.tts_microsoft_meta.to_string(),
+        "baidu" => {
+            if values.tts_baidu_api_key.trim().is_empty() || values.tts_baidu_secret_key.trim().is_empty() {
+                t.tts_baidu_meta_missing.to_string()
+            } else {
+                t.tts_baidu_meta_configured.to_string()
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+fn refresh_tts_engine_list(hwnd: HWND) {
+    let Some((labels, selected)) = with_state(hwnd, |st| {
+        let labels: Vec<String> = st.values.tts_engine_order.iter()
+            .map(|k| engine_title(k).to_string()).collect();
+        let selected = st.values.tts_engine_order.iter().position(|k| *k == st.values.tts_selected_engine);
+        (labels, selected)
+    }) else { return; };
+    let list = control_hwnd(hwnd, ID_TTS_ENGINE_LIST);
+    fill_list(list, &labels, selected);
+}
+
+fn local_language_supported(tag: &str, voices: &[LocalVoiceOption], selected_voice: &str) -> bool {
+    if voices.is_empty() { return true; }
+    let base = tag.split('-').next().unwrap_or(tag).to_ascii_lowercase();
+    if selected_voice.is_empty() {
+        voices.iter().any(|v| v.culture.split('-').next().unwrap_or("").eq_ignore_ascii_case(&base))
+    } else {
+        voices.iter().filter(|v| v.name == selected_voice)
+            .any(|v| v.culture.split('-').next().unwrap_or("").eq_ignore_ascii_case(&base))
+    }
+}
+
+fn available_languages(engine: &str, values: &SettingsValues) -> Vec<String> {
+    let enabled = values.tts_languages.get(engine).cloned().unwrap_or_default();
+    values.language_catalog.iter().filter(|tag| {
+        if enabled.iter().any(|e| e.eq_ignore_ascii_case(tag)) { return false; }
+        match engine {
+            "baidu" => {
+                let base = tag.split('-').next().unwrap_or(tag).to_ascii_lowercase();
+                base == "zh" || base == "en"
+            }
+            "local" => local_language_supported(tag, &values.local_voices, &values.tts_local_engine),
+            _ => true,
+        }
+    }).cloned().collect()
+}
+
+fn refresh_tts_langs(hwnd: HWND) {
+    let Some((enabled, available, selected_index)) = with_state(hwnd, |st| {
+        let engine = st.values.tts_selected_engine.clone();
+        let enabled = st.values.tts_languages.get(&engine).cloned().unwrap_or_default();
+        if !matches!(&st.selected_lang, Some(tag) if enabled.iter().any(|e| e == tag)) {
+            st.selected_lang = enabled.first().cloned();
+        }
+        let selected_index = st.selected_lang.as_ref().and_then(|tag| enabled.iter().position(|e| e == tag));
+        let available = available_languages(&engine, &st.values);
+        (enabled, available, selected_index)
+    }) else { return; };
+    fill_list(control_hwnd(hwnd, ID_TTS_LANG_LIST), &enabled, selected_index);
+    set_picker(hwnd, ID_TTS_LANG_ADD_PICK, available, 0);
+}
+
+fn load_tts_fields(hwnd: HWND) {
+    let Some((engine, lang, voices, voice_name, baidu_key, baidu_secret, baidu_per, rate, pitch)) =
+        with_state(hwnd, |st| {
+            let engine = st.values.tts_selected_engine.clone();
+            let lang = st.selected_lang.clone();
+            let key = lang.as_ref().map(|tag| format!("{engine}:{tag}"));
+            let rate = key.as_ref().and_then(|k| st.values.tts_rate.get(k).copied()).unwrap_or(1.0);
+            let pitch = key.as_ref().and_then(|k| st.values.tts_pitch.get(k).copied()).unwrap_or(1.0);
+            (
+                engine,
+                lang,
+                st.values.local_voices.clone(),
+                st.values.tts_local_engine.clone(),
+                st.values.tts_baidu_api_key.clone(),
+                st.values.tts_baidu_secret_key.clone(),
+                st.values.tts_baidu_per,
+                rate,
+                pitch,
+            )
+        })
+    else { return; };
+    let t = strings();
+    let mut voice_items = vec![t.tts_voice_default.to_string()];
+    let mut voice_index = 0usize;
+    for (i, v) in voices.iter().enumerate() {
+        voice_items.push(format!("{} ({})", v.name, v.culture));
+        if v.name == voice_name {
+            voice_index = i + 1;
+        }
+    }
+    set_picker(hwnd, ID_TTS_LOCAL_VOICE, voice_items, voice_index);
+    set_text(hwnd, ID_TTS_BAIDU_KEY, &baidu_key);
+    set_text(hwnd, ID_TTS_BAIDU_SECRET, &baidu_secret);
+    set_text(hwnd, ID_TTS_BAIDU_PER, &baidu_per.to_string());
+    set_text(hwnd, ID_TTS_RATE, &fmt_num(rate));
+    set_text(hwnd, ID_TTS_PITCH, &fmt_num(pitch));
+    let has_lang = lang.is_some();
+    unsafe {
+        EnableWindow(control_hwnd(hwnd, ID_TTS_RATE), has_lang as i32);
+        EnableWindow(control_hwnd(hwnd, ID_TTS_PITCH), has_lang as i32);
+        EnableWindow(control_hwnd(hwnd, ID_TTS_PREVIEW), has_lang as i32);
+    }
+    update_tts_visibility(hwnd);
+    unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+}
+
+fn preview_tts(hwnd: HWND) {
+    flush_tts(hwnd);
+    let request = with_state(hwnd, |st| {
+        let engine = st.values.tts_selected_engine.clone();
+        let tag = st.selected_lang.clone()?;
+        let key = format!("{engine}:{tag}");
+        Some(PreviewRequest {
+            engine,
+            tag,
+            rate: st.values.tts_rate.get(&key).copied().unwrap_or(1.0),
+            pitch: st.values.tts_pitch.get(&key).copied().unwrap_or(1.0),
+            baidu_api_key: st.values.tts_baidu_api_key.clone(),
+            baidu_secret_key: st.values.tts_baidu_secret_key.clone(),
+            baidu_per: st.values.tts_baidu_per,
+            local_engine: st.values.tts_local_engine.clone(),
+        })
+    }).flatten();
+    let Some(request) = request else { return; };
+    let callback = with_state(hwnd, |st| st.preview.take()).flatten();
+    if let Some(callback) = &callback {
+        callback(request);
+    }
+    with_state(hwnd, |st| st.preview = callback);
+}
+
+fn flush_tts(hwnd: HWND) {    let rate_text = text_of(hwnd, ID_TTS_RATE);
+    let pitch_text = text_of(hwnd, ID_TTS_PITCH);
+    let key_text = text_of(hwnd, ID_TTS_BAIDU_KEY);
+    let secret_text = text_of(hwnd, ID_TTS_BAIDU_SECRET);
+    let per_text = text_of(hwnd, ID_TTS_BAIDU_PER);
+    let voice_idx = picker_index(hwnd, ID_TTS_LOCAL_VOICE) as isize;
+    let snapshot = with_state(hwnd, |st| {
+        (
+            st.values.tts_selected_engine.clone(),
+            st.selected_lang.clone(),
+            st.values.local_voices.clone(),
+        )
+    });
+    let Some((engine, lang, voices)) = snapshot else { return; };
+    with_state(hwnd, |st| {
+        st.values.tts_baidu_api_key = key_text;
+        st.values.tts_baidu_secret_key = secret_text;
+        if let Ok(per) = per_text.trim().parse::<i32>() {
+            st.values.tts_baidu_per = per.max(1);
+        } else if per_text.trim().is_empty() {
+            st.values.tts_baidu_per = 4119;
+        }
+        if voice_idx >= 0 {
+            if voice_idx == 0 {
+                st.values.tts_local_engine.clear();
+                st.values.tts_local_engine_label = strings().tts_voice_default.to_string();
+            } else if let Some(voice) = voices.get((voice_idx - 1) as usize) {
+                st.values.tts_local_engine = voice.name.clone();
+                st.values.tts_local_engine_label = format!("{} ({})", voice.name, voice.culture);
+            }
+        }
+        if let Some(lang) = lang {
+            let key = format!("{engine}:{lang}");
+            let rate = rate_text.trim().parse::<f32>().unwrap_or(1.0).clamp(0.5, 2.0);
+            let pitch = pitch_text.trim().parse::<f32>().unwrap_or(1.0).clamp(0.5, 1.5);
+            st.values.tts_rate.insert(key.clone(), rate);
+            st.values.tts_pitch.insert(key, pitch);
+        }
+    });
+}
+
+fn normalize_enabled_engines(state: &mut State) {
+    let order = state.values.tts_engine_order.clone();
+    let enabled = &state.values.tts_enabled_engines;
+    state.values.tts_enabled_engines = order.into_iter()
+        .filter(|key| enabled.iter().any(|e| e == key))
+        .collect();
+}
+
+fn handle_tts_engine_selected(hwnd: HWND) {
+    let Some(index) = list_selected(hwnd, ID_TTS_ENGINE_LIST) else { return; };
+    flush_tts(hwnd);
+    let changed = with_state(hwnd, |st| {
+        let Some(key) = st.values.tts_engine_order.get(index).cloned() else { return; };
+        if st.values.tts_selected_engine == key { return; }
+        st.values.tts_selected_engine = normalize_engine_key(&key);
+        st.selected_lang = st.values.tts_languages.get(&key).and_then(|l| l.first().cloned());
+    });
+    if changed.is_some() {
+        refresh_tts_langs(hwnd);
+        load_tts_fields(hwnd);
+        update_tts_visibility(hwnd);
+    }
+}
+
+fn toggle_tts_engine(hwnd: HWND) {
+    let Some(index) = list_selected(hwnd, ID_TTS_ENGINE_LIST) else { return; };
+    flush_tts(hwnd);
+    with_state(hwnd, |st| {
+        let Some(key) = st.values.tts_engine_order.get(index).cloned() else { return; };
+        if st.values.tts_enabled_engines.iter().any(|e| *e == key) {
+            st.values.tts_enabled_engines.retain(|e| *e != key);
+        } else {
+            st.values.tts_enabled_engines.push(key);
+        }
+        normalize_enabled_engines(st);
+    });
+    refresh_tts_engine_list(hwnd);
+    refresh_tts_langs(hwnd);
+    load_tts_fields(hwnd);
+    update_tts_visibility(hwnd);
+}
+
+fn handle_tts_lang_selected(hwnd: HWND) {
+    let Some(index) = list_selected(hwnd, ID_TTS_LANG_LIST) else { return; };
+    let next = with_state(hwnd, |st| {
+        let engine = st.values.tts_selected_engine.clone();
+        st.values.tts_languages.get(&engine).and_then(|l| l.get(index).cloned())
+    }).flatten();
+    if next.is_none() { return; }
+    flush_tts(hwnd);
+    with_state(hwnd, |st| st.selected_lang = next);
+    load_tts_fields(hwnd);
+}
+
+fn handle_tts_command(hwnd: HWND, id: u16) {
+    match id {
+        ID_TTS_ENGINE_UP | ID_TTS_ENGINE_DOWN => {
+            flush_tts(hwnd);
+            let Some(index) = list_selected(hwnd, ID_TTS_ENGINE_LIST) else { return; };
+            let target = if id == ID_TTS_ENGINE_UP { index.checked_sub(1) } else { Some(index + 1) };
+            let moved = with_state(hwnd, |st| {
+                let target = target.filter(|t| *t < st.values.tts_engine_order.len())?;
+                st.values.tts_engine_order.swap(index, target);
+                normalize_enabled_engines(st);
+                Some(target)
+            }).flatten();
+            if let Some(target) = moved {
+                refresh_tts_engine_list(hwnd);
+                // fill_list selected uses state's engine, now at `target`.
+                let list = control_hwnd(hwnd, ID_TTS_ENGINE_LIST);
+                UPDATING.store(true, Ordering::Relaxed);
+                unsafe { SendMessageW(list, LB_SETCURSEL, target, 0) };
+                UPDATING.store(false, Ordering::Relaxed);
+                refresh_tts_langs(hwnd);
+                load_tts_fields(hwnd);
+            }
+        }
+        ID_TTS_LANG_ADD => {
+            let avail_index = picker_index(hwnd, ID_TTS_LANG_ADD_PICK);
+            let available = with_state(hwnd, |st| {
+                available_languages(&st.values.tts_selected_engine, &st.values)
+            }).unwrap_or_default();
+            let Some(tag) = available.get(avail_index).cloned() else { return; };
+            flush_tts(hwnd);
+            with_state(hwnd, |st| {
+                let engine = st.values.tts_selected_engine.clone();
+                st.values.tts_languages.entry(engine).or_default().push(tag.clone());
+                st.selected_lang = Some(tag);
+            });
+            refresh_tts_langs(hwnd);
+            load_tts_fields(hwnd);
+        }
+        ID_TTS_LANG_REMOVE => {
+            let Some(lang_index) = list_selected(hwnd, ID_TTS_LANG_LIST) else { return; };
+            let (engine, tag) = with_state(hwnd, |st| {
+                let engine = st.values.tts_selected_engine.clone();
+                let tag = st.values.tts_languages.get(&engine).and_then(|l| l.get(lang_index).cloned());
+                (engine, tag)
+            }).unwrap_or((String::new(), None));
+            let Some(tag) = tag else { return; };
+            flush_tts(hwnd);
+            with_state(hwnd, |st| {
+                if let Some(list) = st.values.tts_languages.get_mut(&engine) {
+                    list.retain(|t| *t != tag);
+                }
+                let key = format!("{engine}:{tag}");
+                st.values.tts_rate.remove(&key);
+                st.values.tts_pitch.remove(&key);
+                st.selected_lang = st.values.tts_languages.get(&engine).and_then(|l| {
+                    l.get(lang_index.saturating_sub(1).min(l.len().saturating_sub(1))).cloned()
+                });
+            });
+            refresh_tts_langs(hwnd);
+            load_tts_fields(hwnd);
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Online engine page
+// ---------------------------------------------------------------------------
+
+fn online_name(engine: &OnlineEngineValue) -> String {
+    if engine.name.trim().is_empty() { engine.id.clone() } else { engine.name.clone() }
+}
+
+fn refresh_online_list(hwnd: HWND) {
+    let Some((labels, selected)) = with_state(hwnd, |st| {
+        let labels: Vec<String> = st.values.online_engines.iter()
+            .map(|e| online_name(e)).collect();
+        let selected = st.online_selected.filter(|i| *i < labels.len());
+        (labels, selected)
+    }) else { return; };
+    fill_list(control_hwnd(hwnd, ID_ONLINE_LIST), &labels, selected);
+}
+
+fn load_online_fields(hwnd: HWND) {
+    let Some(engine) = with_state(hwnd, |st| {
+        st.online_selected.and_then(|i| st.values.online_engines.get(i).cloned())
+    }).flatten() else {
+        for id in [ID_ONLINE_NAME, ID_ONLINE_API_BASE, ID_ONLINE_API_KEY, ID_ONLINE_MODEL, ID_ONLINE_TEMP, ID_ONLINE_MAX_TOKENS, ID_ONLINE_PROMPT] {
+            set_text(hwnd, id, "");
+        }
+        set_picker(hwnd, ID_ONLINE_MODEL_PICK, Vec::new(), 0);
+        for id in [ID_ONLINE_NAME, ID_ONLINE_API_BASE, ID_ONLINE_API_KEY, ID_ONLINE_MODEL, ID_ONLINE_MODEL_PICK, ID_ONLINE_TEMP, ID_ONLINE_MAX_TOKENS, ID_ONLINE_PROMPT] {
+            unsafe { EnableWindow(control_hwnd(hwnd, id), 0) };
+        }
+        unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+        return;
+    };
+    set_text(hwnd, ID_ONLINE_NAME, &engine.name);
+    set_text(hwnd, ID_ONLINE_API_BASE, &engine.api_base);
+    set_text(hwnd, ID_ONLINE_API_KEY, &engine.api_key);
+    set_text(hwnd, ID_ONLINE_TEMP, &format!("{}", engine.temperature));
+    set_text(hwnd, ID_ONLINE_MAX_TOKENS, &engine.max_tokens.to_string());
+    set_text(hwnd, ID_ONLINE_MODEL, &engine.model);
+    let prompt = wide(&engine.prompt.replace('\n', "\r\n"));
+    let prompt_hwnd = control_hwnd(hwnd, ID_ONLINE_PROMPT);
+    unsafe { SetWindowTextW(prompt_hwnd, prompt.as_ptr()) };
+    let selected = engine.models.iter().position(|m| *m == engine.model).unwrap_or(0);
+    let has_models = !engine.models.is_empty();
+    set_picker(hwnd, ID_ONLINE_MODEL_PICK, engine.models.clone(), selected);
+    for id in [ID_ONLINE_NAME, ID_ONLINE_API_BASE, ID_ONLINE_API_KEY, ID_ONLINE_MODEL, ID_ONLINE_TEMP, ID_ONLINE_MAX_TOKENS, ID_ONLINE_PROMPT] {
+        unsafe { EnableWindow(control_hwnd(hwnd, id), 1) };
+    }
+    unsafe { EnableWindow(control_hwnd(hwnd, ID_ONLINE_MODEL_PICK), has_models as i32); }
+    unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+}
+
+fn flush_online(hwnd: HWND) {
+    let Some(index) = with_state(hwnd, |st| st.online_selected).flatten() else { return; };
+    let name = text_of(hwnd, ID_ONLINE_NAME);
+    let api_base = text_of(hwnd, ID_ONLINE_API_BASE);
+    let api_key = text_of(hwnd, ID_ONLINE_API_KEY);
+    let model = text_of(hwnd, ID_ONLINE_MODEL).trim().to_string();
+    let temp_text = text_of(hwnd, ID_ONLINE_TEMP);
+    let max_text = text_of(hwnd, ID_ONLINE_MAX_TOKENS);
+    let prompt = text_of(hwnd, ID_ONLINE_PROMPT);
+    with_state(hwnd, |st| {
+        let Some(engine) = st.values.online_engines.get_mut(index) else { return; };
+        // Android OnlineEngineSettingsActivity: blank name/API base keep the
+        // current value, temperature clamps to 0..2 and max tokens to
+        // 64..32768; a blank prompt restores the engine's default prompt.
+        if !name.trim().is_empty() {
+            engine.name = name.trim().to_string();
+        }
+        if !api_base.trim().is_empty() {
+            engine.api_base = api_base.trim().to_string();
+        }
+        engine.api_key = api_key.trim().to_string();
+        if !model.is_empty() {
+            engine.model = model;
+        }
+        if let Ok(temp) = temp_text.trim().parse::<f32>() {
+            engine.temperature = temp.clamp(0.0, 2.0);
+        }
+        if let Ok(max) = max_text.trim().parse::<u32>() {
+            engine.max_tokens = max.clamp(64, 32768);
+        }
+        if prompt.trim().is_empty() {
+            let fallback = st.values.online_templates.iter()
+                .find(|t| t.id == engine.id || t.id.starts_with(engine.id.split('-').next().unwrap_or("")))
+                .map(|t| t.prompt.clone())
+                .unwrap_or_default();
+            if !fallback.is_empty() { engine.prompt = fallback; } else if engine.prompt.trim().is_empty() {
+                engine.prompt = prompt;
+            }
+        } else {
+            engine.prompt = prompt;
+        }
+    });
+}
+
+fn handle_online_selected(hwnd: HWND) {
+    let Some(index) = list_selected(hwnd, ID_ONLINE_LIST) else { return; };
+    flush_online(hwnd);
+    with_state(hwnd, |st| st.online_selected = Some(index));
+    load_online_fields(hwnd);
+}
+
+fn handle_online_command(hwnd: HWND, id: u16) {
+    match id {
+        ID_ONLINE_UP | ID_ONLINE_DOWN => {
+            flush_online(hwnd);
+            let moved = with_state(hwnd, |st| {
+                let i = st.online_selected?;
+                let target = if id == ID_ONLINE_UP { i.checked_sub(1) } else { Some(i + 1) };
+                let target = target.filter(|t| *t < st.values.online_engines.len())?;
+                st.values.online_engines.swap(i, target);
+                st.online_selected = Some(target);
+                Some(())
+            }).is_some();
+            if moved {
+                refresh_online_list(hwnd);
+                load_online_fields(hwnd);
+            }
+        }
+        ID_ONLINE_ADD_INDEX | ID_ONLINE_ADD_DEEPSEEK => {
+            flush_online(hwnd);
+            let wanted = if id == ID_ONLINE_ADD_INDEX { "index-translate" } else { "deepseek" };
+            let selected = with_state(hwnd, |st| {
+                let template = st.values.online_templates.iter()
+                    .find(|t| t.id == wanted || t.id.starts_with(wanted.split('-').next().unwrap_or(wanted)))
+                    .cloned()
+                    .or_else(|| st.values.online_templates.iter().find(|t| t.id == wanted).cloned());
+                let Some(template) = template else { return; };
+                if let Some(existing) = st.values.online_engines.iter().position(|e| e.id == template.id) {
+                    st.online_selected = Some(existing);
+                    return;
+                }
+                st.values.online_engines.push(template);
+                st.online_selected = Some(st.values.online_engines.len() - 1);
+            });
+            if selected.is_some() {
+                refresh_online_list(hwnd);
+                load_online_fields(hwnd);
+            }
+        }
+        ID_ONLINE_REMOVE => {
+            flush_online(hwnd);
+            let Some(index) = with_state(hwnd, |st| st.online_selected).flatten() else { return; };
+            let dark = with_state(hwnd, |st| st.dark).unwrap_or(false);
+            if !ui::message_dialog(hwnd, strings().settings_title, strings().confirm_remove_online, dark, true) { return; }
+            with_state(hwnd, |st| {
+                if index < st.values.online_engines.len() {
+                    st.values.online_engines.remove(index);
+                }
+                st.online_selected = if st.values.online_engines.is_empty() {
+                    None
+                } else {
+                    Some(index.min(st.values.online_engines.len() - 1))
+                };
+            });
+            refresh_online_list(hwnd);
+            load_online_fields(hwnd);
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generic collection/save
+// ---------------------------------------------------------------------------
+
 fn collect_values(hwnd: HWND) -> SettingsValues {
+    flush_tts(hwnd);
+    flush_online(hwnd);
+    let fallback = defaults();
+    let base = with_state(hwnd, |st| st.values.clone()).unwrap_or(fallback);
+    let font_key = match picker_index(hwnd, ID_ANKI_FONT) {
+        0 => "SMALL",
+        2 => "LARGE",
+        _ => "MEDIUM",
+    };
     SettingsValues {
         double_click_window_ms: number_of(hwnd, ID_DBLCLICK).clamp(100, 2000),
         zoom_percent: number_of(hwnd, ID_ZOOM).clamp(50, 200),
+        autostart: checked(hwnd, ID_AUTOSTART),
         renderer_idle_timeout_seconds: number_of(hwnd, ID_IDLE).clamp(10, 3600),
         warm_up_renderer: checked(hwnd, ID_WARMUP),
+        theme_mode: match picker_index(hwnd, ID_THEME) {
+            1 => "light".to_string(),
+            2 => "dark".to_string(),
+            _ => "system".to_string(),
+        },
+        quick_hotkey: {
+            let value = text_of(hwnd, ID_QUICK_HOTKEY).trim().to_string();
+            if crate::hotkey::hotkey_is_valid(&value) { value } else { base.quick_hotkey.clone() }
+        },
+        main_hotkey: {
+            let value = text_of(hwnd, ID_MAIN_HOTKEY).trim().to_string();
+            if crate::hotkey::hotkey_is_valid(&value) { value } else { base.main_hotkey.clone() }
+        },
+        ocr_hotkey: {
+            let value = text_of(hwnd, ID_OCR_HOTKEY).trim().to_string();
+            if crate::hotkey::hotkey_is_valid(&value) { value } else { base.ocr_hotkey.clone() }
+        },
         proxy: text_of(hwnd, ID_PROXY),
         anki_endpoint: text_of(hwnd, ID_ANKI_ENDPOINT),
         anki_deck: text_of(hwnd, ID_ANKI_DECK),
         anki_model: text_of(hwnd, ID_ANKI_MODEL),
+        anki_tags: text_of(hwnd, ID_ANKI_TAGS),
+        anki_show_phonetic_on_front: checked(hwnd, ID_ANKI_PHONETIC),
+        anki_show_sentence_on_front: checked(hwnd, ID_ANKI_SENTENCE),
+        anki_speak_on_front: checked(hwnd, ID_ANKI_AUDIO),
+        anki_font_size: font_key.to_string(),
         anki_enabled: checked(hwnd, ID_ANKI_ENABLED),
         volume_percent: number_of(hwnd, ID_VOLUME).clamp(0, 100),
         auto_pronounce: checked(hwnd, ID_AUTO_PRONOUNCE),
-        online_engine_enabled: checked(hwnd, ID_ONLINE_ENGINE),
+        tts_engine_order: base.tts_engine_order,
+        tts_enabled_engines: base.tts_enabled_engines,
+        tts_selected_engine: base.tts_selected_engine,
+        tts_local_engine: base.tts_local_engine,
+        tts_local_engine_label: base.tts_local_engine_label,
+        tts_baidu_api_key: base.tts_baidu_api_key,
+        tts_baidu_secret_key: base.tts_baidu_secret_key,
+        tts_baidu_per: base.tts_baidu_per,
+        tts_languages: base.tts_languages,
+        tts_rate: base.tts_rate,
+        tts_pitch: base.tts_pitch,
+        local_voices: base.local_voices,
+        language_catalog: base.language_catalog,
+        online_engines: base.online_engines,
+        online_templates: base.online_templates,
+    }
+}
+
+struct CaptureState {
+    result: Option<String>,
+    done: bool,
+    /// First Ctrl+C seen; waiting for a second one within the double-click
+    /// window before settling on a single Ctrl+C binding.
+    pending_ctrl_c: bool,
+}
+
+const TIMER_CAPTURE_CTRL_C: usize = 1;
+
+const HOTKEY_CAPTURE_CLASS: &str = "EasyDictWinHotkeyCapture";
+
+fn capture_hotkey(parent: HWND, _current: &str) -> Option<String> {
+    let instance = unsafe { GetModuleHandleW(ptr::null()) };
+    let class = wide(HOTKEY_CAPTURE_CLASS);
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: 0,
+        lpfnWndProc: Some(hotkey_capture_wndproc),
+        cbClsExtra: 0, cbWndExtra: 0, hInstance: instance,
+        hIcon: crate::icon::app_icon(),
+        hCursor: unsafe { LoadCursorW(ptr::null_mut(), IDC_ARROW) },
+        hbrBackground: (COLOR_BTNFACE as usize + 1) as HBRUSH,
+        lpszMenuName: ptr::null(),
+        lpszClassName: class.as_ptr(),
+        hIconSm: crate::icon::app_icon(),
+    };
+    unsafe {
+        if RegisterClassExW(&wc) == 0 && GetLastError() != 1410 { return None; }
+    }
+    let title = wide(strings().hotkey_capture_title);
+    let class_u = wide(HOTKEY_CAPTURE_CLASS);
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST,
+            class_u.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+            CW_USEDEFAULT, CW_USEDEFAULT, s(420), s(130),
+            parent, ptr::null_mut(), instance, ptr::null(),
+        )
+    };
+    if hwnd.is_null() { return None; }
+    center(parent, hwnd);
+    let font = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
+    let hint = wide(strings().hotkey_capture_hint);
+    let static_class = wide("STATIC");
+    let label = unsafe {
+        CreateWindowExW(
+            0, static_class.as_ptr(), hint.as_ptr(),
+            WS_CHILD | WS_VISIBLE | 0x0001, // SS_CENTER
+            s(12), s(24), s(380), s(40),
+            hwnd, ptr::null_mut(), instance, ptr::null(),
+        )
+    };
+    if !label.is_null() {
+        unsafe { SendMessageW(label, WM_SETFONT, font as usize, 1) };
+    }
+    let mut state = CaptureState { result: None, done: false, pending_ctrl_c: false };
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut state as *mut _ as isize);
+        EnableWindow(parent, 0);
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        SetFocus(hwnd);
+    }
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    loop {
+        let ret = unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) };
+        if ret <= 0 { break; }
+        unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if state.done { break; }
+    }
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        KillTimer(hwnd, TIMER_CAPTURE_CTRL_C);
+        DestroyWindow(hwnd);
+        EnableWindow(parent, 1);
+        SetForegroundWindow(parent);
+    }
+    state.result
+}
+
+unsafe extern "system" fn hotkey_capture_wndproc(
+    hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CaptureState;
+                if p.is_null() { return 0; }
+                let st = &mut *p;
+                let vk = wparam as u32;
+                // Ignore keyboard auto-repeat: holding Ctrl+C must not count
+                // as the second press of a double Ctrl+C.
+                if (lparam as u32 & (1 << 30)) != 0 { return 0; }
+                if vk == 0x1B { // Esc cancels
+                    st.pending_ctrl_c = false;
+                    KillTimer(hwnd, TIMER_CAPTURE_CTRL_C);
+                    st.done = true;
+                    PostMessageW(hwnd, WM_NULL, 0, 0);
+                    return 0;
+                }
+                if crate::hotkey::is_modifier_vk(vk) { return 0; }
+                let key = |vk: i32| -> bool {
+                    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+                    (GetAsyncKeyState(vk) as u16 & 0x8000) != 0
+                };
+                let ctrl = key(0x11) || key(0xA2) || key(0xA3);
+                let alt = key(0x12) || key(0xA4) || key(0xA5);
+                let shift = key(0x10) || key(0xA0) || key(0xA1);
+                let win = key(0x5B) || key(0x5C);
+                match crate::hotkey::hotkey_from_key(vk, ctrl, alt, shift, win) {
+                    Some(binding) if binding == "Ctrl+C" => {
+                        if st.pending_ctrl_c {
+                            st.pending_ctrl_c = false;
+                            KillTimer(hwnd, TIMER_CAPTURE_CTRL_C);
+                            st.result = Some("Ctrl+Ctrl+C".to_string());
+                            st.done = true;
+                            PostMessageW(hwnd, WM_NULL, 0, 0);
+                        } else {
+                            st.pending_ctrl_c = true;
+                            let ms = crate::hotkey::double_click_window_ms().max(100);
+                            SetTimer(hwnd, TIMER_CAPTURE_CTRL_C, ms, None);
+                        }
+                    }
+                    Some(binding) => {
+                        if st.pending_ctrl_c {
+                            st.pending_ctrl_c = false;
+                            KillTimer(hwnd, TIMER_CAPTURE_CTRL_C);
+                        }
+                        st.result = Some(binding);
+                        st.done = true;
+                        PostMessageW(hwnd, WM_NULL, 0, 0);
+                    }
+                    None => {
+                        // A bare key without a modifier is not a valid global
+                        // hotkey; keep the capture dialog open.
+                    }
+                }
+                0
+            }
+            WM_TIMER if wparam == TIMER_CAPTURE_CTRL_C => {
+                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CaptureState;
+                if !p.is_null() {
+                    let st = &mut *p;
+                    if st.pending_ctrl_c {
+                        st.pending_ctrl_c = false;
+                        KillTimer(hwnd, TIMER_CAPTURE_CTRL_C);
+                        st.result = Some("Ctrl+C".to_string());
+                        st.done = true;
+                        PostMessageW(hwnd, WM_NULL, 0, 0);
+                    }
+                }
+                0
+            }
+            WM_CLOSE => {
+                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CaptureState;
+                if !p.is_null() {
+                    (*p).pending_ctrl_c = false;
+                    KillTimer(hwnd, TIMER_CAPTURE_CTRL_C);
+                    (*p).done = true;
+                }
+                PostMessageW(hwnd, WM_NULL, 0, 0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
     }
 }
 
@@ -525,18 +1835,53 @@ fn handle_command(hwnd: HWND, id: u16) {
             paths.sort_by_key(|p| import_priority(p));
             with_state(hwnd, |s| {
                 for path in paths {
+                    let temp_id = next_temp_id(s);
                     // Resource files are registered but never get their own
                     // row: the list contains dictionaries (MDX) only.
                     if is_mdx(&path) {
                         let name = path.file_name()
                             .map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                        let row = DictRow { id: next_temp_id(s), name, enabled: true };
+                        let row = DictRow {
+                            id: temp_id, name, enabled: true, title: String::new(),
+                            format: "MDX".into(), size_bytes: 0, path: String::new(),
+                        };
                         s.rows.push(row);
+                        s.operations.push(DictionaryOp::Import { path, temp_id });
+                    } else {
+                        s.operations.push(DictionaryOp::Import { path, temp_id });
                     }
-                    s.operations.push(DictionaryOp::Import(path));
                 }
             });
             refresh_list(hwnd);
+        }
+        ID_DICT_DETAILS => {
+            let detail = selected(hwnd).and_then(|index| with_state(hwnd, |s| s.rows.get(index).cloned())).flatten();
+            if let Some(row) = detail {
+                let title = if row.title.trim().is_empty() { &row.name } else { &row.title };
+                let size = if row.size_bytes > 0 {
+                    format!("{:.2} MB", row.size_bytes as f64 / (1024.0 * 1024.0))
+                } else { "-".to_string() };
+                let body = format!(
+                    "{title}\n{}\n{}: {}\n{}: {}\n{}: {}",
+                    row.name,
+                    if strings().lang == Lang::ZhCn { "格式" } else { "Format" }, row.format,
+                    if strings().lang == Lang::ZhCn { "大小" } else { "Size" }, size,
+                    if strings().lang == Lang::ZhCn { "路径" } else { "Path" }, row.path,
+                );
+                let dark = with_state(hwnd, |s| s.dark).unwrap_or(false);
+                let _ = ui::message_dialog(hwnd, strings().btn_details, &body, dark, false);
+            }
+        }
+        ID_QUICK_BIND | ID_MAIN_BIND | ID_OCR_BIND => {
+            let id = match id {
+                ID_QUICK_BIND => ID_QUICK_HOTKEY,
+                ID_MAIN_BIND => ID_MAIN_HOTKEY,
+                _ => ID_OCR_HOTKEY,
+            };
+            let current = text_of(hwnd, id);
+            if let Some(binding) = capture_hotkey(hwnd, &current) {
+                set_text(hwnd, id, &binding);
+            }
         }
         ID_REMOVE => {
             let index = selected(hwnd);
@@ -551,17 +1896,7 @@ fn handle_command(hwnd: HWND, id: u16) {
             }
         }
         ID_TOGGLE => {
-            let index = selected(hwnd);
-            let changed = with_state(hwnd, |s| {
-                index.and_then(|index| s.rows.get_mut(index).map(|row| {
-                    row.enabled = !row.enabled;
-                    (row.id, row.enabled)
-                }))
-            }).flatten();
-            if let Some((row_id, enabled)) = changed {
-                with_state(hwnd, |s| s.operations.push(DictionaryOp::SetEnabled(row_id, enabled)));
-                refresh_list(hwnd);
-            }
+            toggle_selected_dict(hwnd);
         }
         ID_UP | ID_DOWN => {
             let index = selected(hwnd);
@@ -577,19 +1912,37 @@ fn handle_command(hwnd: HWND, id: u16) {
             if let Some(t) = moved {
                 refresh_list(hwnd);
                 let list = control_hwnd(hwnd, ID_LIST);
+                UPDATING.store(true, Ordering::Relaxed);
                 unsafe { SendMessageW(list, LB_SETCURSEL, t, 0) };
+                UPDATING.store(false, Ordering::Relaxed);
             }
         }
+        ID_TTS_ENGINE_UP | ID_TTS_ENGINE_DOWN
+        | ID_TTS_LANG_ADD | ID_TTS_LANG_REMOVE => handle_tts_command(hwnd, id),
+        ID_TTS_PREVIEW => preview_tts(hwnd),
+        ID_LANGUAGE_JAPANESE => {
+            let callback = with_state(hwnd, |st| st.japanese.take()).flatten();
+            if let Some(callback) = &callback {
+                callback(hwnd);
+            }
+            with_state(hwnd, |st| st.japanese = callback);
+        }
+        ID_LANGUAGE_OCR => {
+            let callback = with_state(hwnd, |st| st.ocr.take()).flatten();
+            if let Some(callback) = &callback {
+                callback(hwnd);
+            }
+            with_state(hwnd, |st| st.ocr = callback);
+        }
+        ID_ONLINE_UP | ID_ONLINE_DOWN
+        | ID_ONLINE_ADD_INDEX | ID_ONLINE_ADD_DEEPSEEK | ID_ONLINE_REMOVE => handle_online_command(hwnd, id),
         ID_SAVE => {
             let values = collect_values(hwnd);
-            with_state(hwnd, |s| { s.values = values; s.saved = true; s.done = true; });
-            // Wake the nested modal loop without posting WM_QUIT to the
-            // thread: the outer shell loop must stay alive.
-            unsafe { PostMessageW(hwnd, WM_NULL, 0, 0) };
+            with_state(hwnd, |s| s.values = values);
+            unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
         }
         ID_CANCEL | 2 => {
-            with_state(hwnd, |s| { s.done = true; });
-            unsafe { PostMessageW(hwnd, WM_NULL, 0, 0) };
+            unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
         }
         _ => {}
     }
@@ -612,10 +1965,547 @@ fn next_temp_id(state: &State) -> i64 {
     state.rows.iter().map(|r| r.id).min().unwrap_or(0).saturating_sub(1)
 }
 
+const TIMER_EMIT: usize = 1;
+const TIMER_HOVER: usize = 2;
+
+/// Mouse-driven LBN_SELCHANGE only (keyboard selection never toggles a switch).
+fn switch_click_on_row(hwnd: HWND, id: u16, row: usize) -> bool {
+    unsafe {
+        if (GetKeyState(0x01) as u16 & 0x8000) == 0 { return false; }
+        let h = control_hwnd(hwnd, id);
+        if h.is_null() { return false; }
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        ScreenToClient(h, &mut pt);
+        let mut rc: RECT = std::mem::zeroed();
+        let ok = SendMessageW(h, 0x0198, row, &mut rc as *mut RECT as LPARAM) != -1; // LB_GETITEMRECT
+        if !ok { return false; }
+        let sr = unsafe { switch_rect(rc) };
+        pt.x >= sr.left - s(6) && pt.x <= sr.right + s(6) && pt.y >= rc.top && pt.y < rc.bottom
+    }
+}
+
+fn toggle_selected_dict(hwnd: HWND) -> bool {
+    let index = selected(hwnd);
+    let changed = with_state(hwnd, |s| {
+        index.and_then(|index| s.rows.get_mut(index).map(|row| {
+            row.enabled = !row.enabled;
+            (row.id, row.enabled)
+        }))
+    }).flatten();
+    if let Some((row_id, enabled)) = changed {
+        with_state(hwnd, |s| s.operations.push(DictionaryOp::SetEnabled(row_id, enabled)));
+        refresh_list(hwnd);
+        true
+    } else {
+        false
+    }
+}
+
+fn toggle_selected_online(hwnd: HWND) -> bool {
+    flush_online(hwnd);
+    let changed = with_state(hwnd, |st| {
+        let i = st.online_selected?;
+        let engine = st.values.online_engines.get_mut(i)?;
+        engine.enabled = !engine.enabled;
+        Some(())
+    }).is_some();
+    if changed {
+        refresh_online_list(hwnd);
+        load_online_fields(hwnd);
+    }
+    changed
+}
+
+fn poll_hover(hwnd: HWND) {
+    unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        let under = WindowFromPoint(pt);
+        let mut new_ctrl: Option<u16> = None;
+        let mut new_row: Option<(u16, usize)> = None;
+        if under == hwnd || IsChild(hwnd, under) != 0 {
+            let (ctrl, is_list) = with_state(hwnd, |st| {
+                st.controls.iter().find(|c| c.hwnd.0 == under)
+                    .map(|c| (c.id, matches!(c.id, ID_LIST | ID_TTS_ENGINE_LIST | ID_ONLINE_LIST | ID_TTS_LANG_LIST)))
+                    .unwrap_or((0, false))
+            }).unwrap_or((0, false));
+            if ctrl != 0 && !is_list {
+                if (GetWindowLongPtrW(under, GWL_STYLE) as u32 & WS_DISABLED) == 0 {
+                    let mut buf = [0u16; 16];
+                    let n = GetClassNameW(under, buf.as_mut_ptr(), buf.len() as i32);
+                    if String::from_utf16_lossy(&buf[..n.max(0) as usize]).eq_ignore_ascii_case("Button") {
+                        new_ctrl = Some(ctrl);
+                    }
+                }
+            } else if is_list {
+                let mut cp = pt;
+                ScreenToClient(under, &mut cp);
+                let mut cr: RECT = std::mem::zeroed();
+                GetClientRect(under, &mut cr);
+                if cp.x >= 0 && cp.y >= 0 && cp.x < cr.right && cp.y < cr.bottom {
+                    let lp = ((cp.y as u32 & 0xFFFF) << 16) | (cp.x as u32 & 0xFFFF);
+                    let r = SendMessageW(under, 0x01A9, 0, lp as isize); // LB_ITEMFROMPOINT
+                    let outside = ((r >> 16) & 0xFFFF) != 0;
+                    if !outside {
+                        let index = (r & 0xFFFF) as usize;
+                        let count = SendMessageW(under, 0x018B, 0, 0) as usize; // LB_GETCOUNT
+                        if index < count { new_row = Some((ctrl, index)); }
+                    }
+                }
+            }
+        }
+        let (old_ctrl, old_row, changed_ctrl, changed_row) = with_state(hwnd, |st| {
+            let oc = st.hover_control; let or = st.hover_list_row;
+            let cc = oc != new_ctrl; let cr = or != new_row;
+            st.hover_control = new_ctrl; st.hover_list_row = new_row;
+            (oc, or, cc, cr)
+        }).unwrap_or((None, None, false, false));
+        if changed_ctrl {
+            for id in [old_ctrl, new_ctrl].into_iter().flatten() {
+                let h = control_hwnd(hwnd, id);
+                if !h.is_null() { InvalidateRect(h, ptr::null(), 0); }
+            }
+        }
+        if changed_row {
+            for (id, _) in [old_row, new_row].into_iter().flatten() {
+                let h = control_hwnd(hwnd, id);
+                if !h.is_null() { InvalidateRect(h, ptr::null(), 0); }
+            }
+        }
+    }
+}
+
+/// Defer the host callback out of the current WM_COMMAND so the control and
+/// list first repaint, and coalesce rapid edits into one apply.
+fn schedule_emit(hwnd: HWND) {
+    let already = with_state(hwnd, |s| {
+        if s.emit_pending { return true; }
+        s.emit_pending = true;
+        false
+    }).unwrap_or(true);
+    if !already {
+        unsafe { SetTimer(hwnd, TIMER_EMIT, 80, None) };
+    }
+}
+
 fn selected(hwnd: HWND) -> Option<usize> {
-    let index = unsafe { SendMessageW(control_hwnd(hwnd, ID_LIST), LB_GETCURSEL, 0, 0) };
+    let index = list_selected(hwnd, ID_LIST);
     let len = with_state(hwnd, |s| s.rows.len()).unwrap_or(0);
-    (index >= 0 && (index as usize) < len).then_some(index as usize)
+    index.filter(|i| *i < len)
+}
+
+/// Apply the current control values immediately via the host callback. The
+/// settings window has no Save/Cancel buttons: every committed edit, toggle,
+/// combo choice, list operation and dictionary operation is sent as soon as
+/// it happens.
+fn emit_change(hwnd: HWND) -> Option<SettingsValues> {
+    let values = collect_values(hwnd);
+    let operations = with_state(hwnd, |s| {
+        s.values = values.clone();
+        std::mem::take(&mut s.operations)
+    }).unwrap_or_default();
+    let mut notify = with_state(hwnd, |s| s.notify.take()).flatten();
+    if let Some(callback) = notify.as_mut() {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            callback(SettingsResult { saved: true, values: values.clone(), operations });
+        }));
+        if let Err(payload) = result {
+            crate::log_panic("settings notify", payload);
+        }
+    }
+    with_state(hwnd, |s| s.notify = notify);
+    Some(values)
+}
+
+fn sync_settings_theme(hwnd: HWND) {
+    let mode = match picker_index(hwnd, ID_THEME) {
+        1 => "light",
+        2 => "dark",
+        _ => "system",
+    };
+    let want_dark = Theme::from_mode(mode).is_dark();
+    CURRENT_DARK.store(want_dark, Ordering::Relaxed);
+    let changed = with_state(hwnd, |s| {
+        if s.dark == want_dark { return None; }
+        s.dark = want_dark;
+        let p = Palette::new(want_dark);
+        let old_card = s.card_brush;
+        let old_input = s.input_brush;
+        s.card_brush = create_brush(p.card_bg);
+        s.input_brush = create_brush(p.input_bg);
+        Some((old_card, old_input))
+    }).flatten();
+    if let Some((old_card, old_input)) = changed {
+        unsafe {
+            if !old_card.is_null() { DeleteObject(old_card as HGDIOBJ); }
+            if !old_input.is_null() { DeleteObject(old_input as HGDIOBJ); }
+            // Repaint the shell and every child with the new palette.
+            InvalidateRect(hwnd, ptr::null(), 0);
+            let mut child = GetWindow(hwnd, GW_CHILD);
+            while !child.is_null() {
+                InvalidateRect(child, ptr::null(), 0);
+                child = GetWindow(child, GW_HWNDNEXT);
+            }
+        }
+    }
+}
+
+unsafe fn row_background(d: &DRAWITEMSTRUCT, p: &Palette, hovered: bool) -> bool {
+    unsafe {
+        let selected = d.itemState & (ODS_SELECTED as u32) != 0;
+        let bg = if selected { p.nav_selected } else if hovered { p.row_hover } else { p.input_bg };
+        let brush = CreateSolidBrush(bg);
+        FillRect(d.hDC, &d.rcItem, brush);
+        DeleteObject(brush);
+        selected
+    }
+}
+
+unsafe fn switch_rect(rc: RECT) -> RECT {
+    let tw = s(40);
+    let th = s(22);
+    RECT {
+        left: rc.right - s(14) - tw,
+        top: rc.top + (rc.bottom - rc.top - th) / 2,
+        right: rc.right - s(14),
+        bottom: rc.top + (rc.bottom - rc.top - th) / 2 + th,
+    }
+}
+
+unsafe fn draw_dict_row(d: &DRAWITEMSTRUCT, p: &Palette) {
+    unsafe {
+        let index = d.itemID as usize;
+        if d.itemID == u32::MAX { return; }
+        let parent = GetParent(d.hwndItem);
+        let Some(row) = with_state(parent, |s| s.rows.get(index).cloned()).flatten() else { return; };
+        let hovered = with_state(parent, |s| s.hover_list_row == Some((ID_LIST, index))).unwrap_or(false);
+        row_background(d, p, hovered);
+        let font = {
+            let f = SendMessageW(d.hwndItem, WM_GETFONT, 0, 0) as HFONT;
+            if f.is_null() { GetStockObject(DEFAULT_GUI_FONT) as HFONT } else { f }
+        };
+        let mut name_rc = d.rcItem;
+        name_rc.left += s(12);
+        name_rc.right -= s(64);
+        gdi_text(d.hDC, &row.name, name_rc, p.text, font,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        ui::draw_toggle(d.hDC, switch_rect(d.rcItem), row.enabled, p, hovered, false);
+    }
+}
+
+unsafe fn draw_tts_engine_row(d: &DRAWITEMSTRUCT, p: &Palette) {
+    unsafe {
+        let index = d.itemID as usize;
+        if d.itemID == u32::MAX { return; }
+        let parent = GetParent(d.hwndItem);
+        let Some((key, enabled, meta)) = with_state(parent, |s| {
+            let key = s.values.tts_engine_order.get(index)?.clone();
+            let enabled = s.values.tts_enabled_engines.iter().any(|e| *e == key);
+            let meta = tts_engine_meta(&s.values, &key);
+            Some((key, enabled, meta))
+        }).flatten() else { return; };
+        let hovered = with_state(parent, |s| s.hover_list_row == Some((ID_TTS_ENGINE_LIST, index))).unwrap_or(false);
+        row_background(d, p, hovered);
+        let font = {
+            let f = SendMessageW(d.hwndItem, WM_GETFONT, 0, 0) as HFONT;
+            if f.is_null() { GetStockObject(DEFAULT_GUI_FONT) as HFONT } else { f }
+        };
+        let small = ui::create_font(s(11), FW_NORMAL as i32);
+        let mut title_rc = d.rcItem;
+        title_rc.left += s(12);
+        title_rc.right -= s(64);
+        title_rc.top += s(5);
+        title_rc.bottom = title_rc.top + s(20);
+        gdi_text(d.hDC, engine_title(&key), title_rc, p.text, font,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        let mut meta_rc = d.rcItem;
+        meta_rc.left += s(12);
+        meta_rc.right -= s(64);
+        meta_rc.top += s(25);
+        gdi_text(d.hDC, &meta, meta_rc, p.muted, small,
+            DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        DeleteObject(small as HGDIOBJ);
+        ui::draw_toggle(d.hDC, switch_rect(d.rcItem), enabled, p, hovered, false);
+    }
+}
+
+unsafe fn draw_online_row(d: &DRAWITEMSTRUCT, p: &Palette) {
+    unsafe {
+        let index = d.itemID as usize;
+        if d.itemID == u32::MAX { return; }
+        let parent = GetParent(d.hwndItem);
+        let Some((name, enabled)) = with_state(parent, |s| {
+            let e = s.values.online_engines.get(index)?;
+            Some((online_name(e), e.enabled))
+        }).flatten() else { return; };
+        let hovered = with_state(parent, |s| s.hover_list_row == Some((ID_ONLINE_LIST, index))).unwrap_or(false);
+        row_background(d, p, hovered);
+        let font = {
+            let f = SendMessageW(d.hwndItem, WM_GETFONT, 0, 0) as HFONT;
+            if f.is_null() { GetStockObject(DEFAULT_GUI_FONT) as HFONT } else { f }
+        };
+        let mut name_rc = d.rcItem;
+        name_rc.left += s(12);
+        name_rc.right -= s(64);
+        gdi_text(d.hDC, &name, name_rc, if enabled { p.text } else { p.muted }, font,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        ui::draw_toggle(d.hDC, switch_rect(d.rcItem), enabled, p, hovered, false);
+    }
+}
+
+unsafe fn draw_tts_lang_row(d: &DRAWITEMSTRUCT, p: &Palette) {
+    unsafe {
+        let index = d.itemID as usize;
+        if d.itemID == u32::MAX { return; }
+        let parent = GetParent(d.hwndItem);
+        let Some((tag, summary)) = with_state(parent, |s| {
+            let engine = s.values.tts_selected_engine.clone();
+            let tag = s.values.tts_languages.get(&engine)?.get(index)?.clone();
+            let key = format!("{}:{}", engine, tag);
+            let rate = s.values.tts_rate.get(&key).copied().unwrap_or(1.0);
+            let pitch = s.values.tts_pitch.get(&key).copied().unwrap_or(1.0);
+            let t = strings();
+            Some((tag, format!("{} {} · {} {}", t.lbl_rate, fmt_num(rate), t.lbl_pitch, fmt_num(pitch))))
+        }).flatten() else { return; };
+        let hovered = with_state(parent, |s| s.hover_list_row == Some((ID_TTS_LANG_LIST, index))).unwrap_or(false);
+        row_background(d, p, hovered);
+        let font = {
+            let f = SendMessageW(d.hwndItem, WM_GETFONT, 0, 0) as HFONT;
+            if f.is_null() { GetStockObject(DEFAULT_GUI_FONT) as HFONT } else { f }
+        };
+        let small = ui::create_font(s(11), FW_NORMAL as i32);
+        let mut rc = d.rcItem;
+        rc.left += s(10);
+        rc.right -= s(120);
+        gdi_text(d.hDC, &tag, rc, p.text, font,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        let mut sr = d.rcItem;
+        sr.left += s(130);
+        sr.right -= s(10);
+        gdi_text(d.hDC, &summary, sr, p.muted, small,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        DeleteObject(small as HGDIOBJ);
+    }
+}
+
+unsafe fn draw_toggle(hdc: HDC, rc: RECT, checked: bool, p: &Palette, font: HFONT, text: &str, disabled: bool, hovered: bool) {
+    unsafe {
+        let label_rc = RECT { left: rc.left + s(4), top: rc.top, right: rc.right - s(54), bottom: rc.bottom };
+        let color = if disabled { p.muted } else { p.text };
+        gdi_text(hdc, text, label_rc, color, font, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        let tw = s(40);
+        let th = s(22);
+        let tr = RECT {
+            left: rc.right - tw,
+            top: rc.top + (rc.bottom - rc.top - th) / 2,
+            right: rc.right,
+            bottom: rc.top + (rc.bottom - rc.top - th) / 2 + th,
+        };
+        ui::draw_toggle(hdc, tr, checked, p, hovered, disabled);
+    }
+}
+
+fn button_kind(id: u16) -> ButtonKind {
+    if matches!(id, ID_REMOVE | ID_TTS_LANG_REMOVE | ID_ONLINE_REMOVE) {
+        ButtonKind::Danger
+    } else if id == ID_IMPORT {
+        ButtonKind::Primary
+    } else {
+        ButtonKind::Secondary
+    }
+}
+
+unsafe fn draw_picker(hdc: HDC, rc: RECT, text: &str, p: &Palette, font: HFONT, hovered: bool, disabled: bool) {
+    unsafe {
+        let bg = if disabled { p.input_bg_disabled } else { p.input_bg };
+        let border = if disabled {
+            p.card_border
+        } else if hovered {
+            p.primary
+        } else {
+            p.input_border
+        };
+        let rad = s(4);
+        gdi_round_rect(hdc, rc.left, rc.top, rc.right, rc.bottom, rad, Some(bg), Some((s(1), border)));
+        let chev_rc = RECT { left: rc.right - s(26), top: rc.top, right: rc.right - s(6), bottom: rc.bottom };
+        ui::draw_chevron(hdc, chev_rc, if disabled { p.muted } else { p.muted }, true);
+        if text.is_empty() { return; }
+        let mut tr = rc;
+        tr.left += s(10);
+        tr.right -= s(26);
+        let color = if disabled { p.muted } else { p.text };
+        gdi_text(hdc, text, tr, color, font,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    }
+}
+
+unsafe fn draw_owner_button(d: &DRAWITEMSTRUCT, p: &Palette) -> bool {
+    unsafe {
+        let id = d.CtlID as u16;
+        let hwnd = d.hwndItem;
+        let mut buf = [0u16; 1024];
+        let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        let text = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+        let font = {
+            let f = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
+            if f.is_null() { GetStockObject(DEFAULT_GUI_FONT) as HFONT } else { f }
+        };
+        let parent = GetParent(hwnd);
+        let hovered = with_state(parent, |s| s.hover_control == Some(id)).unwrap_or(false);
+        let pressed = d.itemState & (ODS_SELECTED as u32) != 0;
+        let disabled = d.itemState & (ODS_DISABLED as u32) != 0;
+        if is_toggle_id(id) {
+            let is_checked = SendMessageW(hwnd, BM_GETCHECK, 0, 0) as usize == BST_CHECKED;
+            draw_toggle(d.hDC, d.rcItem, is_checked, p, font, &text, disabled, hovered);
+            return true;
+        }
+        if is_picker_id(id) {
+            draw_picker(d.hDC, d.rcItem, &text, p, font, hovered, disabled);
+            if d.itemState & (ODS_FOCUS as u32) != 0 && !disabled {
+                gdi_round_rect(d.hDC, d.rcItem.left, d.rcItem.top, d.rcItem.right, d.rcItem.bottom, s(4), None, Some((s(1), p.primary)));
+            }
+            return true;
+        }
+        if matches!(id, ID_LANGUAGE_JAPANESE | ID_LANGUAGE_OCR) {
+            let bg = if pressed { p.button_pressed } else if hovered { p.row_hover } else { p.card_bg };
+            gdi_round_rect(d.hDC, d.rcItem.left, d.rcItem.top, d.rcItem.right, d.rcItem.bottom, s(8), Some(bg), Some((s(1), p.card_border)));
+            let (title, desc) = text.split_once('\n').unwrap_or((text.as_str(), ""));
+            let mut tr = d.rcItem;
+            tr.left += s(16);
+            tr.right -= s(34);
+            tr.top += s(7);
+            tr.bottom = tr.top + s(22);
+            gdi_text(d.hDC, title, tr, p.text, font, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            if !desc.is_empty() {
+                let small = ui::create_font(s(11), FW_NORMAL as i32);
+                let mut dr = d.rcItem;
+                dr.left += s(16);
+                dr.right -= s(34);
+                dr.top += s(29);
+                gdi_text(d.hDC, desc, dr, p.muted, small, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                DeleteObject(small as HGDIOBJ);
+            }
+            let chev = RECT { left: d.rcItem.right - s(28), top: d.rcItem.top, right: d.rcItem.right - s(12), bottom: d.rcItem.bottom };
+            ui::draw_chevron_right(d.hDC, chev, p.muted);
+            if d.itemState & (ODS_FOCUS as u32) != 0 {
+                gdi_round_rect(d.hDC, d.rcItem.left, d.rcItem.top, d.rcItem.right, d.rcItem.bottom, s(8), None, Some((s(1), p.primary)));
+            }
+            return true;
+        }
+        let focused = d.itemState & (ODS_FOCUS as u32) != 0;
+        ui::draw_button(d.hDC, d.rcItem, &text, p, font, hovered, pressed, focused, disabled, button_kind(id));
+        true
+    }
+}
+
+unsafe fn paint_shell(hwnd: HWND) {
+    unsafe {
+        let mut ps: PAINTSTRUCT = std::mem::zeroed();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        let mut client: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut client);
+        let w = client.right;
+        let h = client.bottom;
+        let mem = CreateCompatibleDC(hdc);
+        let bmp = CreateCompatibleBitmap(hdc, w, h);
+        let old_bmp = SelectObject(mem, bmp);
+        let (dark, active, hover, font) = with_state(hwnd, |s| (s.dark, s.active_page, s.hover_nav, s.font))
+            .unwrap_or((false, 0, None, ptr::null_mut()));
+        let p = Palette::new(dark);
+        let bg = CreateSolidBrush(p.window_bg);
+        FillRect(mem, &client, bg);
+        DeleteObject(bg);
+        // Sidebar surface.
+        let side = RECT { left: 0, top: 0, right: s(SIDEBAR_W), bottom: h };
+        let sb = CreateSolidBrush(p.sidebar_bg);
+        FillRect(mem, &side, sb);
+        DeleteObject(sb);
+        // Sidebar brand.
+        let brand_font = CreateFontW(-s(20), 0, 0, 0, FW_SEMIBOLD as i32, 0, 0, 0,
+            DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32, (DEFAULT_PITCH | FF_DONTCARE) as u32, wide("Segoe UI").as_ptr());
+        let brand_rc = RECT { left: s(22), top: s(22), right: s(SIDEBAR_W - 12), bottom: s(54) };
+        gdi_text(mem, strings().settings_title, brand_rc, p.text, brand_font, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DeleteObject(brand_font);
+        // Navigation items.
+        for i in 0..PAGE_ORDER.len() {
+            let top = s(NAV_TOP + i as i32 * NAV_PITCH);
+            let item = RECT { left: s(12), top, right: s(SIDEBAR_W - 12), bottom: top + s(NAV_H) };
+            if i as u8 == active {
+                gdi_round_rect(mem, item.left, item.top, item.right, item.bottom, s(8), Some(p.nav_selected), None);
+                gdi_round_rect(mem, s(2), top + s(8), s(5), top + s(NAV_H - 8), s(2), Some(p.primary), None);
+            } else if hover == Some(i as u8) {
+                gdi_round_rect(mem, item.left, item.top, item.right, item.bottom, s(8), Some(p.nav_hover), None);
+            }
+            let mut text_rc = item;
+            text_rc.left += s(18);
+            let color = if i as u8 == active { p.primary } else { p.text };
+            gdi_text(mem, page_title(i as u8), text_rc, color, font, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+        // Header.
+        let title_font = CreateFontW(-s(22), 0, 0, 0, FW_SEMIBOLD as i32, 0, 0, 0,
+            DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32, (DEFAULT_PITCH | FF_DONTCARE) as u32, wide("Segoe UI").as_ptr());
+        let title_rc = RECT { left: s(208), top: s(20), right: s(910), bottom: s(52) };
+        gdi_text(mem, page_title(active), title_rc, p.text, title_font, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DeleteObject(title_font);
+        let sub_rc = RECT { left: s(209), top: s(52), right: s(910), bottom: s(72) };
+        gdi_text(mem, page_subtitle(), sub_rc, p.muted, font, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        // Card containers for each page (rounded iced-style containers).
+        let card = |l: i32, t: i32, r: i32, b: i32| {
+            gdi_round_rect(mem, s(l), s(t), s(r), s(b), s(12), Some(p.card_bg), Some((1, p.card_border)));
+        };
+        let page = PAGE_ORDER.get(active as usize).copied().unwrap_or(PAGE_DICT);
+        match page {
+            PAGE_DICT => card(204, 100, 912, 584),
+            PAGE_GENERAL => {
+                card(204, 100, 912, 230);
+                card(204, 236, 912, 312);
+                card(204, 318, 912, 504);
+            }
+            PAGE_AUDIO => card(204, 100, 912, 584),
+            PAGE_NETWORK => card(204, 100, 912, 584),
+            PAGE_ANKI => card(204, 100, 912, 554),
+            PAGE_LANGUAGE => card(204, 100, 912, 244),
+            _ => {}
+        }
+        // Rounded field frames behind EDIT / LISTBOX children. iced text_input
+        // and pick_list use the weakest surface, a 1px border, and switch that
+        // border to the primary color while focused.
+        let (active_controls, focused_edit) = with_state(hwnd, |st| {
+            (st.controls.iter().map(|c| (c.hwnd.0, c.id, c.frame)).collect::<Vec<_>>(), st.focused_edit)
+        }).unwrap_or_default();
+        let mut origin = POINT { x: 0, y: 0 };
+        ClientToScreen(hwnd, &mut origin);
+        for (ch, id, frame) in active_controls {
+            if ch.is_null() || !is_field_frame_id(id) || IsWindowVisible(ch) == 0 { continue; }
+            let rc = if let Some((l, t, r, b)) = frame {
+                RECT { left: l, top: t, right: r, bottom: b }
+            } else {
+                let mut wr: RECT = std::mem::zeroed();
+                GetWindowRect(ch, &mut wr);
+                RECT { left: wr.left - origin.x, top: wr.top - origin.y, right: wr.right - origin.x, bottom: wr.bottom - origin.y }
+            };
+            let style = GetWindowLongPtrW(ch, GWL_STYLE) as u32;
+            let disabled = style & WS_DISABLED != 0;
+            let fill = p.input_bg;
+            let border = if disabled { p.card_border } else if focused_edit == Some(id) { p.primary } else { p.input_border };
+            let pad = s(1).max(1);
+            gdi_round_rect(mem, rc.left - pad, rc.top - pad, rc.right + pad, rc.bottom + pad,
+                s(5) + pad, Some(fill), Some((s(1), border)));
+        }
+        // Subtle divider between sidebar and content.
+        let div = CreateSolidBrush(p.divider);
+        let dr = RECT { left: s(SIDEBAR_W - 1), top: 0, right: s(SIDEBAR_W), bottom: h };
+        FillRect(mem, &dr, div);
+        DeleteObject(div);
+        BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, old_bmp);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+        EndPaint(hwnd, &ps);
+    }
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -628,33 +2518,236 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match msg {
-            WM_COMMAND => {
-                handle_command(hwnd, (wparam & 0xFFFF) as u16);
+            WM_NCCALCSIZE => DefWindowProcW(hwnd, msg, wparam, lparam),
+            WM_NCCREATE => { DefWindowProcW(hwnd, msg, wparam, lparam); 1 }
+            WM_ERASEBKGND => 1,
+            WM_PAINT => {
+                paint_shell(hwnd);
                 0
             }
-            WM_NOTIFY => {
+            WM_DRAWITEM => {
                 if lparam != 0 {
-                    let hdr = &*(lparam as *const NMHDR);
-                    if hdr.idFrom == ID_TABS as usize && hdr.code == TCN_SELCHANGE {
-                        let tab = control_hwnd(hwnd, ID_TABS);
-                        let index = SendMessageW(tab, TCM_GETCURSEL, 0, 0) as u8;
-                        apply_page(hwnd, index);
+                    let d = &*(lparam as *const DRAWITEMSTRUCT);
+                    let dark = with_state(hwnd, |s| s.dark).unwrap_or(false);
+                    let p = Palette::new(dark);
+                    match d.CtlID as u16 {
+                        ID_LIST => { draw_dict_row(d, &p); return 0; }
+                        ID_TTS_ENGINE_LIST => { draw_tts_engine_row(d, &p); return 0; }
+                        ID_ONLINE_LIST => { draw_online_row(d, &p); return 0; }
+                        ID_TTS_LANG_LIST => { draw_tts_lang_row(d, &p); return 0; }
+                        _ => {}
+                    }
+                    if draw_owner_button(d, &p) { return 0; }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_MEASUREITEM => {
+                if lparam != 0 {
+                    let m = &mut *(lparam as *mut MEASUREITEMSTRUCT);
+                    let h = match m.CtlID as u16 {
+                        ID_LIST => Some(38),
+                        ID_TTS_ENGINE_LIST => Some(46),
+                        ID_ONLINE_LIST => Some(40),
+                        ID_TTS_LANG_LIST => Some(34),
+                        _ => None,
+                    };
+                    if let Some(h) = h {
+                        m.itemHeight = s(h) as u32;
+                        return 1;
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_TIMER if wparam == TIMER_HOVER => {
+                poll_hover(hwnd);
+                0
+            }
+            WM_TIMER if wparam == TIMER_EMIT => {
+                KillTimer(hwnd, TIMER_EMIT);
+                with_state(hwnd, |s| s.emit_pending = false);
+                emit_change(hwnd);
+                sync_settings_theme(hwnd);
+                0
+            }
+            WM_CTLCOLORSTATIC => {
+                let hdc = wparam as HDC;
+                let child = lparam as HWND;
+                let mut buf = [0u16; 16];
+                let n = GetClassNameW(child, buf.as_mut_ptr(), buf.len() as i32);
+                let is_edit = String::from_utf16_lossy(&buf[..n.max(0) as usize]).eq_ignore_ascii_case("Edit");
+                let (text, bg, brush) = with_state(hwnd, |s| {
+                    let p = Palette::new(s.dark);
+                    if is_edit {
+                        let disabled = (GetWindowLongPtrW(child, GWL_STYLE) as u32 & WS_DISABLED) != 0;
+                        (if disabled { p.muted } else { p.text }, p.input_bg, s.input_brush)
+                    } else {
+                        (p.text, p.card_bg, s.card_brush)
+                    }
+                }).unwrap_or((0, 0, ptr::null_mut()));
+                SetTextColor(hdc, text);
+                SetBkColor(hdc, bg);
+                SetBkMode(hdc, TRANSPARENT as i32);
+                if brush.is_null() { DefWindowProcW(hwnd, msg, wparam, lparam) } else { brush as LRESULT }
+            }
+            WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN => {
+                let hdc = wparam as HDC;
+                let (text, bg, brush) = with_state(hwnd, |s| {
+                    let p = Palette::new(s.dark);
+                    (p.text, p.input_bg, s.input_brush)
+                }).unwrap_or((0, 0, ptr::null_mut()));
+                SetTextColor(hdc, text);
+                SetBkColor(hdc, bg);
+                if brush.is_null() { DefWindowProcW(hwnd, msg, wparam, lparam) } else { brush as LRESULT }
+            }
+            WM_MOUSEMOVE => {
+                let x = crate::loword_lparam(lparam) as i32;
+                let y = crate::hiword_lparam(lparam) as i32;
+                let idx = if x < s(SIDEBAR_W) && y >= s(NAV_TOP) {
+                    let i = (y - s(NAV_TOP)) / s(NAV_PITCH);
+                    let within = (y - s(NAV_TOP)) % s(NAV_PITCH) < s(NAV_H);
+                    if within && i >= 0 && (i as usize) < PAGE_ORDER.len() { Some(i as u8) } else { None }
+                } else { None };
+                let changed = with_state(hwnd, |s| {
+                    if s.hover_nav != idx { s.hover_nav = idx; true } else { false }
+                }).unwrap_or(false);
+                if changed { InvalidateRect(hwnd, ptr::null(), 0); }
+                let mut tme: TRACKMOUSEEVENT = std::mem::zeroed();
+                tme.cbSize = std::mem::size_of::<TRACKMOUSEEVENT>() as u32;
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = hwnd;
+                TrackMouseEvent(&mut tme);
+                0
+            }
+            WM_MOUSELEAVE => {
+                let changed = with_state(hwnd, |s| {
+                    if s.hover_nav.take().is_some() { true } else { false }
+                }).unwrap_or(false);
+                if changed { InvalidateRect(hwnd, ptr::null(), 0); }
+                0
+            }
+            WM_LBUTTONDOWN => {
+                let x = crate::loword_lparam(lparam) as i32;
+                let y = crate::hiword_lparam(lparam) as i32;
+                if x < s(SIDEBAR_W) && y >= s(NAV_TOP) {
+                    let i = (y - s(NAV_TOP)) / s(NAV_PITCH);
+                    let within = (y - s(NAV_TOP)) % s(NAV_PITCH) < s(NAV_H);
+                    if within && i >= 0 && (i as usize) < PAGE_ORDER.len() {
+                        switch_page(hwnd, i as u8);
+                        return 0;
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            ui::WM_APP_PICKER_RESULT => {
+                picker_apply_result(hwnd, wparam as u16, lparam as usize);
+                0
+            }
+            WM_COMMAND => {
+                let id = (wparam & 0xFFFF) as u16;
+                let code = ((wparam >> 16) & 0xFFFF) as usize;
+                // Owner-drawn checkboxes do not toggle their check state
+                // automatically; mirror a normal checkbox click first so the
+                // immediate-apply callback reads the new value.
+                if !UPDATING.load(Ordering::Relaxed) && is_toggle_id(id) && code == 0 {
+                    let h = control_hwnd(hwnd, id);
+                    if !h.is_null() {
+                        let cur = SendMessageW(h, BM_GETCHECK, 0, 0) as usize == BST_CHECKED;
+                        SendMessageW(h, BM_SETCHECK, if cur { 0 } else { BST_CHECKED }, 0);
+                        InvalidateRect(h, ptr::null(), 0);
+                    }
+                }
+                if !UPDATING.load(Ordering::Relaxed) {
+                    if is_picker_id(id) && code == 0 {
+                        picker_open(hwnd, id);
+                        return 0;
+                    }
+                    match id {
+                        ID_TTS_ENGINE_LIST if code == LBN_SELCHANGE => {
+                            handle_tts_engine_selected(hwnd);
+                            if let Some(row) = list_selected(hwnd, ID_TTS_ENGINE_LIST) {
+                                if switch_click_on_row(hwnd, ID_TTS_ENGINE_LIST, row) {
+                                    toggle_tts_engine(hwnd);
+                                }
+                            }
+                            schedule_emit(hwnd);
+                            return 0;
+                        }
+                        ID_TTS_LANG_LIST if code == LBN_SELCHANGE => {
+                            handle_tts_lang_selected(hwnd);
+                            return 0;
+                        }
+                        ID_ONLINE_LIST if code == LBN_SELCHANGE => {
+                            handle_online_selected(hwnd);
+                            if let Some(row) = list_selected(hwnd, ID_ONLINE_LIST) {
+                                if switch_click_on_row(hwnd, ID_ONLINE_LIST, row) {
+                                    toggle_selected_online(hwnd);
+                                }
+                            }
+                            schedule_emit(hwnd);
+                            return 0;
+                        }
+                        ID_LIST if code == LBN_SELCHANGE => {
+                            if let Some(row) = list_selected(hwnd, ID_LIST) {
+                                if switch_click_on_row(hwnd, ID_LIST, row) {
+                                    if toggle_selected_dict(hwnd) { schedule_emit(hwnd); }
+                                }
+                            }
+                            return 0;
+                        }
+                        _ => {}
+                    }
+                    if code == 0x0100 || code == 0x0200 { // EN_SETFOCUS / EN_KILLFOCUS
+                        with_state(hwnd, |s| {
+                            if code == 0x0100 {
+                                s.focused_edit = Some(id);
+                            } else if s.focused_edit == Some(id) {
+                                s.focused_edit = None;
+                            }
+                        });
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                }
+                let ops_before = with_state(hwnd, |s| s.operations.len()).unwrap_or(0);
+                handle_command(hwnd, id);
+                if !UPDATING.load(Ordering::Relaxed) {
+                    let ops_after = with_state(hwnd, |s| s.operations.len()).unwrap_or(0);
+                    let operation_button = matches!(id, ID_IMPORT | ID_REMOVE | ID_TOGGLE | ID_UP | ID_DOWN);
+                    let should_emit = match code {
+                        0x0300 => is_setting_edit_id(id), // EN_CHANGE
+                        0 => !matches!(id, ID_LANGUAGE_JAPANESE | ID_LANGUAGE_OCR | ID_TTS_PREVIEW
+                            | ID_DICT_DETAILS | ID_TTS_LANG_ADD_PICK | ID_ONLINE_MODEL_PICK)
+                            && !is_picker_id(id),
+                        _ => false,
+                    };
+                    // Up/down/remove/toggle with no selected row produce no
+                    // operation; do not trigger a needless heavy refresh.
+                    let has_effect = !operation_button || ops_after > ops_before;
+                    if should_emit && has_effect {
+                        schedule_emit(hwnd);
                     }
                 }
                 0
             }
             WM_CLOSE => {
-                with_state(hwnd, |s| { s.done = true; });
-                PostMessageW(hwnd, WM_NULL, 0, 0);
+                KillTimer(hwnd, TIMER_EMIT);
+                KillTimer(hwnd, TIMER_HOVER);
+                let pending = with_state(hwnd, |s| {
+                    let p = s.emit_pending;
+                    s.emit_pending = false;
+                    p
+                }).unwrap_or(false);
+                if pending { emit_change(hwnd); }
+                DestroyWindow(hwnd);
                 0
             }
             WM_NCDESTROY => {
-                // Defensive cleanup if the modal loop was left without
-                // taking the state back first.
                 let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
                 if !p.is_null() {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     drop(Box::from_raw(p));
+                }
+                if SETTINGS_HWND.load(Ordering::Acquire) == hwnd as isize {
+                    SETTINGS_HWND.store(0, Ordering::Release);
                 }
                 0
             }
@@ -662,3 +2755,15 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRES
         }
     }
 }
+
+fn _lang_is_chinese(lang: Lang) -> bool {
+    matches!(lang, Lang::ZhCn)
+}
+
+
+
+
+
+
+
+

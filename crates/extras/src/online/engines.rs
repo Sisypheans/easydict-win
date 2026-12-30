@@ -80,7 +80,7 @@ pub fn default_api_base_for(id: &str) -> &'static str {
     if id == ID_DEEPSEEK { DEEPSEEK_API_BASE } else { DEFAULT_API_BASE }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Engine {
     pub id: String,
@@ -113,12 +113,12 @@ impl Engine {
         }
     }
 
-    /// Legacy model name migration, matching `fromJson`.
-    pub fn fixup(&mut self) {
-        if self.id == ID_INDEX && self.model == "Index-Homura-9B" {
+    /// Legacy model/prompt fixups matching Android `fromJson`/`list`.
+    pub fn fixup(&mut self, locale: &str) {
+        if self.id == ID_INDEX && (self.model == "Index-Homura-9B" || self.model == MODEL_35B) {
             self.model = MODEL_9B.into();
         }
-        if self.prompt.is_empty() { self.prompt = default_prompt("en").into(); }
+        if self.prompt.is_empty() { self.prompt = default_prompt(locale).into(); }
     }
 }
 
@@ -149,8 +149,21 @@ impl EngineStore {
     pub fn reload(&mut self) -> Result<()> {
         let raw = std::fs::read_to_string(&self.path)?;
         let mut engines: Vec<Engine> = serde_json::from_str(&raw)?;
-        for engine in &mut engines { engine.fixup(); }
+        // Android `OnlineEngines.list` one-time migration: Index-Translate
+        // 35B becomes 9B and older configs without DeepSeek gain a disabled
+        // DeepSeek entry (an empty list stays empty).
+        let legacy_index = engines.iter().any(|e| e.id == ID_INDEX && e.model == MODEL_35B);
+        let locale = self.locale.clone();
+        for engine in &mut engines { engine.fixup(&locale); }
+        let mut changed = legacy_index;
+        if legacy_index && !engines.is_empty() && !engines.iter().any(|e| e.id == ID_DEEPSEEK) {
+            engines.push(Engine::deepseek(&locale));
+            changed = true;
+        }
         self.engines = engines;
+        if changed {
+            let _ = self.save();
+        }
         Ok(())
     }
 
@@ -159,6 +172,16 @@ impl EngineStore {
     pub fn first_enabled(&self) -> Option<&Engine> { self.engines.iter().find(|e| e.enabled) }
 
     pub fn save(&self) -> Result<()> { save_json(&self.path, &self.engines) }
+
+    /// Replace the whole engine list (settings editor save) and persist it.
+    pub fn replace_all(&mut self, engines: Vec<Engine>) -> Result<()> {
+        self.engines = engines;
+        let locale = self.locale.clone();
+        for engine in &mut self.engines {
+            engine.fixup(&locale);
+        }
+        self.save()
+    }
 
     pub fn update(&mut self, engine: Engine) -> Result<()> {
         if let Some(slot) = self.engines.iter_mut().find(|e| e.id == engine.id) {
@@ -198,10 +221,34 @@ fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
     let raw = serde_json::to_string_pretty(value)?;
     let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, raw)?;
-    if path.is_file() { std::fs::remove_file(path)?; }
-    std::fs::rename(&temp, path).map_err(|e| Error::Online(e.to_string()))?;
-    Ok(())
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&temp)?;
+        f.write_all(raw.as_bytes())?;
+        f.sync_all()?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let from: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
+        let to: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let ok = unsafe {
+            MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = std::fs::remove_file(&temp);
+            return Err(Error::Online(err.to_string()));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(&temp, path).map_err(|e| Error::Online(e.to_string()))
+    }
 }
 
 #[cfg(test)]
