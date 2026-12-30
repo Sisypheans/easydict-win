@@ -385,9 +385,9 @@ struct AppSink {
     dicts: Arc<RwLock<Arc<dict_core::DictionarySet>>>,
     titles: Vec<(u32, String)>,
     host: Option<ul_child_host::Host>,
-    /// Re-entrant events queued while `on_event` is running. wry creates the
-    /// WebView2 environment/controller with a nested Win32 message pump, so
-    /// WM_SIZE/WM_PAINT can fire before `WebHost::new` returns.
+    /// Re-entrant events queued while `on_event` is running. Host creation can
+    /// synchronously pump Win32 messages, so WM_SIZE/WM_PAINT can fire before
+    /// the creation call returns.
     in_event: bool,
     pending_events: std::collections::VecDeque<ShellEvent>,
     dpi: u32,
@@ -1321,9 +1321,6 @@ impl AppSink {
         }
         if let Some(host) = self.host.as_mut() {
             apply_view_metrics(host, &self.config, self.dpi, self.main_mode);
-            // WebView2 only navigates to its virtual origin; dictionary link
-            // URLs arrive through NavigationStarting instead of as a stale
-            // page-load echo, so there is nothing to suppress here.
             self.suppress_url_echo = None;
             host.load_html_with_url(&html, PAGE_URL);
             host.set_visible(true);
@@ -3178,14 +3175,14 @@ impl AppSink {
 
 impl EventSink for AppSink {
     fn on_event(&mut self, event: ShellEvent) {
-        // WebView2 host creation (wry) pumps Win32 messages synchronously until
-        // the environment/controller completes. Queue any re-entrant Shell
-        // events instead of mutating AppSink while the outer dispatch is in
-        // progress, then drain them in order once the current event finishes.
+        // Host creation can pump Win32 messages synchronously. Queue any
+        // re-entrant Shell events instead of mutating AppSink while the outer
+        // dispatch is in progress, then drain them in order once the current
+        // event finishes.
         if self.in_event {
             // Repaint carries a BeginPaint HDC that is only valid inside the
             // nested wndproc call; drop it here and let the outer event's
-            // InvalidateRect produce a fresh paint after WebHost::new returns.
+            // InvalidateRect produce a fresh paint after host creation returns.
             if !matches!(event, ShellEvent::Repaint { .. }) {
                 self.pending_events.push_back(event);
             }
