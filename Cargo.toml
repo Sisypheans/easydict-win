@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/ultralight2-sys",
     "crates/ul-host",
+    "crates/ul-child-host",
     "crates/webview2-host",
     "crates/win-shell",
     "crates/dict-core",
@@ -26,6 +27,7 @@ repository = "local"
 # Workspace-internal crates
 ultralight2-sys = { path = "crates/ultralight2-sys" }
 ul-host = { path = "crates/ul-host" }
+ul-child-host = { path = "crates/ul-child-host" }
 webview2-host = { path = "crates/webview2-host" }
 win-shell = { path = "crates/win-shell" }
 dict-core = { path = "crates/dict-core" }
@@ -46,6 +48,7 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_DataExchange",
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_ProcessStatus",

@@ -111,10 +111,10 @@ fn process_memory_mb() -> (f64, f64) {
     }
 
     /// Log process memory for the embedded web backend.
-    fn log_ul_memory(host: &webview2_host::WebHost, stage: &str) {
+    fn log_ul_memory(host: &ul_child_host::Host, stage: &str) {
         let summary = host.memory_usage();
         let (ws_mb, private_mb) = process_memory_mb();
-        tracing::info!(stage, ws_mb, private_mb, %summary, "webview2 memory");
+        tracing::info!(stage, ws_mb, private_mb, %summary, "ul-child memory");
     }
 
 /// Virtual `file:///res/...` namespace served by the imported dictionaries.
@@ -136,7 +136,7 @@ fn resource_path(path: &str) -> &str {
     p.strip_prefix("res/").unwrap_or(p)
 }
 
-impl webview2_host::ResourceBacking for DictBacking {
+impl ul_child_host::ResourceBacking for DictBacking {
     fn read(&self, path: &str) -> Option<Vec<u8>> {
         let set = self.dicts.read().ok()?;
         let raw = resource_path(path);
@@ -342,7 +342,7 @@ fn view_metrics(
 }
 
 /// Keep the Ultralight view in sync with the real popup client rect.
-fn apply_view_metrics(host: &mut webview2_host::WebHost, config: &storage::Config, dpi: u32, main_mode: bool) {
+fn apply_view_metrics(host: &mut ul_child_host::Host, config: &storage::Config, dpi: u32, main_mode: bool) {
     let client = popup_client_size();
     let (w, h, scale, top, left) = view_metrics(config, dpi, client, main_mode);
     host.resize(w, h, scale);
@@ -384,7 +384,7 @@ struct AppSink {
     db: storage::Db,
     dicts: Arc<RwLock<Arc<dict_core::DictionarySet>>>,
     titles: Vec<(u32, String)>,
-    host: Option<webview2_host::WebHost>,
+    host: Option<ul_child_host::Host>,
     /// Re-entrant events queued while `on_event` is running. wry creates the
     /// WebView2 environment/controller with a nested Win32 message pump, so
     /// WM_SIZE/WM_PAINT can fire before `WebHost::new` returns.
@@ -853,40 +853,46 @@ impl AppSink {
     }
 
     fn ensure_host(&mut self) {
-        if self.host.is_some() {
-            return;
+        if let Some(host) = self.host.as_ref() {
+            if host.is_alive() {
+                return;
+            }
+            tracing::warn!(pid = host.child_pid(), "UL renderer child died; recreating");
+            self.host = None;
         }
         let (width, height, scale, top, left) =
             view_metrics(&self.config, self.dpi, popup_client_size(), self.main_mode);
-        let (host_ws_before, host_private_before) = process_memory_mb();
+        let (parent_ws_before, parent_priv_before) = process_memory_mb();
         tracing::info!(
-            host_ws_before, host_private_before,
-            "creating WebView2 host"
+            parent_ws_before, parent_priv_before,
+            "spawning UL renderer child host"
         );
-        let cfg = webview2_host::WebConfig {
+        let cfg = ul_child_host::HostConfig {
             parent_hwnd: popup_hwnd() as isize,
-            data_dir: storage::data_dir().join("webview2"),
+            x: left,
+            y: top,
             width,
             height,
             device_scale: scale,
-            viewport_top: top,
-            viewport_left: left,
+            sdk_dir: sdk_dir(),
+            cache_dir: storage::data_dir().join("cache"),
+            log_path: storage::data_dir().join("ultralight.log"),
         };
         let backing = Arc::new(DictBacking { dicts: Arc::clone(&self.dicts) });
-        match webview2_host::WebHost::new(cfg, backing) {
+        match ul_child_host::Host::new(cfg, backing) {
             Ok(host) => {
-                let (host_ws_after, host_private_after) = process_memory_mb();
+                let (parent_ws_after, parent_priv_after) = process_memory_mb();
                 tracing::info!(
-                    version = %webview2_host::webview2_version(),
-                    host_ws_before, host_ws_after, host_private_before, host_private_after,
+                    pid = host.child_pid(),
+                    parent_ws_before, parent_ws_after, parent_priv_before, parent_priv_after,
                     width, height, scale, top, left,
-                    "WebView2 host ready"
+                    "UL renderer child host spawned"
                 );
                 log_ul_memory(&host, "host ready");
                 self.host = Some(host);
                 self.force_full_paint = true;
             }
-            Err(e) => tracing::error!(%e, "WebView2 host unavailable"),
+            Err(e) => tracing::error!(%e, "UL renderer child host unavailable"),
         }
     }
 
@@ -909,17 +915,18 @@ impl AppSink {
         }
     }
 
-    /// Release the hidden WebView2 controller and its browser-side page state.
-    /// The next lookup calls `ensure_host()` and creates a fresh WebView2 host.
+    /// Terminate the hidden Ultralight renderer child process. The next lookup
+    /// calls `ensure_host()` and spawns a fresh process/host.
     fn destroy_host_view(&mut self, reason: &'static str) {
         let Some(mut host) = self.host.take() else { return; };
-        let (ws_before, priv_before) = process_memory_mb();
+        let pid = host.child_pid();
+        let (parent_ws_before, parent_priv_before) = process_memory_mb();
         host.set_visible(false);
         drop(host);
-        let (ws_after, priv_after) = process_memory_mb();
+        let (parent_ws_after, parent_priv_after) = process_memory_mb();
         tracing::info!(
-            ws_before, ws_after, priv_before, priv_after, reason,
-            "destroyed WebView2 host"
+            pid, parent_ws_before, parent_ws_after, parent_priv_before, parent_priv_after, reason,
+            "terminated UL renderer child host"
         );
         self.web_visible = false;
         self.force_full_paint = true;
@@ -4109,6 +4116,9 @@ fn init_logging() {
 }
 
 fn main() -> anyhow::Result<()> {
+    if std::env::args().any(|arg| arg == "--ul-renderer-child") {
+        std::process::exit(ul_child_host::run_child());
+    }
     storage::ensure_data_dir()?;
     init_logging();
     let (config, db) = storage::open_default()?;
@@ -4125,13 +4135,13 @@ fn main() -> anyhow::Result<()> {
     let (translate_result_tx, translate_result_rx) = unbounded::<TranslateResult>();
     let (ocr_req_tx, ocr_req_rx) = unbounded::<OcrRequest>();
     let (ocr_res_tx, ocr_res_rx) = unbounded::<OcrResult>();
-    let url_rx = webview2_host::subscribe_urls();
-    let sound_rx = webview2_host::subscribe_sounds();
-    let selection_rx = webview2_host::subscribe_selections();
-    // Bridge callbacks (navigation, dictionary JS audio, context-menu
-    // selection) enqueue into these channels from WebView2 callbacks; post
-    // WM_APP_WAKE after each enqueue so the event-driven loop drains them.
-    webview2_host::set_wake_hook(win_shell::wake);
+    let url_rx = ul_child_host::subscribe_urls();
+    let sound_rx = ul_child_host::subscribe_sounds();
+    let selection_rx = ul_child_host::subscribe_selections();
+    // Child broker callbacks (navigation, dictionary JS audio, context-menu
+    // selection) enqueue into these channels; post WM_APP_WAKE after each
+    // enqueue so the event-driven loop drains them.
+    ul_child_host::set_wake_hook(win_shell::wake);
 
     let docs = db.list()?;
     let set = Arc::new(dict_core::open_docs(&docs).unwrap_or_else(|e| {
