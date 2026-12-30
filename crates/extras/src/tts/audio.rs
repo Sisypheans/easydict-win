@@ -76,11 +76,19 @@ fn audio_thread(rx: mpsc::Receiver<Command>) {
 }
 
 /// Process-wide player so `sound://` links and TTS share one output.
+static PLAYER: OnceLock<SoundPlayer> = OnceLock::new();
+
 pub fn global() -> &'static SoundPlayer {
-    static PLAYER: OnceLock<SoundPlayer> = OnceLock::new();
     PLAYER.get_or_init(SoundPlayer::start)
 }
 
 pub fn play_bytes(bytes: &[u8], volume: f32) { global().play(bytes, volume); }
 
-pub fn stop() { global().stop(); }
+pub fn stop() {
+    // Do not initialize the audio device just because a window was hidden.
+    // `global()` would lazily spawn the audio thread and open the default
+    // sink even when nothing has ever been played.
+    if let Some(player) = PLAYER.get() {
+        player.stop();
+    }
+}
