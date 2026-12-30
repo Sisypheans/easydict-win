@@ -110,16 +110,11 @@ fn process_memory_mb() -> (f64, f64) {
         out.join("; ")
     }
 
-    /// Log process memory + Ultralight categories. Set `EASYDICT_UL_REPORT=1`
-    /// to also append the full multi-line report to app.log.
-    fn log_ul_memory(host: &ul_host::UlHost, stage: &str) {
-        let report = host.memory_usage();
-        let summary = summarize_ul_memory(&report);
+    /// Log process memory for the embedded web backend.
+    fn log_ul_memory(host: &webview2_host::WebHost, stage: &str) {
+        let summary = host.memory_usage();
         let (ws_mb, private_mb) = process_memory_mb();
-        tracing::info!(stage, ws_mb, private_mb, %summary, "ultralight memory");
-        if std::env::var_os("EASYDICT_UL_REPORT").is_some() {
-            tracing::info!(stage, "\n{report}");
-        }
+        tracing::info!(stage, ws_mb, private_mb, %summary, "webview2 memory");
     }
 
 /// Virtual `file:///res/...` namespace served by the imported dictionaries.
@@ -141,8 +136,7 @@ fn resource_path(path: &str) -> &str {
     p.strip_prefix("res/").unwrap_or(p)
 }
 
-impl ul_host::ResourceBacking for DictBacking {
-    fn exists(&self, path: &str) -> bool { self.read(path).is_some() }
+impl webview2_host::ResourceBacking for DictBacking {
     fn read(&self, path: &str) -> Option<Vec<u8>> {
         let set = self.dicts.read().ok()?;
         let raw = resource_path(path);
@@ -348,7 +342,7 @@ fn view_metrics(
 }
 
 /// Keep the Ultralight view in sync with the real popup client rect.
-fn apply_view_metrics(host: &mut ul_host::UlHost, config: &storage::Config, dpi: u32, main_mode: bool) {
+fn apply_view_metrics(host: &mut webview2_host::WebHost, config: &storage::Config, dpi: u32, main_mode: bool) {
     let client = popup_client_size();
     let (w, h, scale, top, left) = view_metrics(config, dpi, client, main_mode);
     host.resize(w, h, scale);
@@ -390,7 +384,12 @@ struct AppSink {
     db: storage::Db,
     dicts: Arc<RwLock<Arc<dict_core::DictionarySet>>>,
     titles: Vec<(u32, String)>,
-    host: Option<ul_host::UlHost>,
+    host: Option<webview2_host::WebHost>,
+    /// Re-entrant events queued while `on_event` is running. wry creates the
+    /// WebView2 environment/controller with a nested Win32 message pump, so
+    /// WM_SIZE/WM_PAINT can fire before `WebHost::new` returns.
+    in_event: bool,
+    pending_events: std::collections::VecDeque<ShellEvent>,
     dpi: u32,
     pronouncer: Arc<extras::tts::Pronouncer>,
     anki_client: extras::anki::Client,
@@ -854,59 +853,40 @@ impl AppSink {
     }
 
     fn ensure_host(&mut self) {
-        let (width, height, scale, top, left) =
-            view_metrics(&self.config, self.dpi, popup_client_size(), self.main_mode);
-        if let Some(host) = self.host.as_mut() {
-            if host.has_view() { return; }
-            let (ws_before, priv_before) = process_memory_mb();
-            let result = host.create_view(width, height, scale, top, left);
-            match result {
-                Ok(()) => {
-                    let (ws_after, priv_after) = process_memory_mb();
-                    tracing::info!(
-                        ws_before, ws_after, priv_before, priv_after,
-                        "recreated Ultralight view"
-                    );
-                    self.force_full_paint = true;
-                }
-                Err(e) => tracing::error!(%e, "Ultralight view unavailable"),
-            }
+        if self.host.is_some() {
             return;
         }
-        let mut cfg = ul_host::UlConfig {
-            sdk_dir: sdk_dir(),
-            cache_dir: storage::data_dir().join("cache"),
-            log_path: storage::data_dir().join("ultralight.log"),
-            width, height, device_scale: scale, viewport_top: top, viewport_left: left,
-            ..Default::default()
-        };
-        cfg.max_fps = 60;
+        let (width, height, scale, top, left) =
+            view_metrics(&self.config, self.dpi, popup_client_size(), self.main_mode);
         let (host_ws_before, host_private_before) = process_memory_mb();
         tracing::info!(
             host_ws_before, host_private_before,
-            "creating Ultralight host"
+            "creating WebView2 host"
         );
-        match ul_host::UlHost::new(cfg) {
+        let cfg = webview2_host::WebConfig {
+            parent_hwnd: popup_hwnd() as isize,
+            data_dir: storage::data_dir().join("webview2"),
+            width,
+            height,
+            device_scale: scale,
+            viewport_top: top,
+            viewport_left: left,
+        };
+        let backing = Arc::new(DictBacking { dicts: Arc::clone(&self.dicts) });
+        match webview2_host::WebHost::new(cfg, backing) {
             Ok(host) => {
-                ul_host::set_resource_backing(Arc::new(DictBacking { dicts: Arc::clone(&self.dicts) }));
+                let (host_ws_after, host_private_after) = process_memory_mb();
                 tracing::info!(
-                    version = %host.sdk().version(),
-                    memory_profile = host.config().memory_profile,
-                    memory_cache_mb = host.config().memory_cache_size / 1_048_576,
-                    min_large_heap_mb = host.config().min_large_heap_size / 1_048_576,
-                    override_ram_mb = host.config().override_ram_size / 1_048_576,
-                    threads = host.config().num_renderer_threads,
-                    enable_compositor = host.config().enable_compositor,
-                    width = host.config().width,
-                    height = host.config().height,
-                    scale = host.config().device_scale,
-                    "Ultralight host ready"
+                    version = %webview2_host::webview2_version(),
+                    host_ws_before, host_ws_after, host_private_before, host_private_after,
+                    width, height, scale, top, left,
+                    "WebView2 host ready"
                 );
                 log_ul_memory(&host, "host ready");
                 self.host = Some(host);
                 self.force_full_paint = true;
             }
-            Err(e) => tracing::error!(%e, "Ultralight host unavailable"),
+            Err(e) => tracing::error!(%e, "WebView2 host unavailable"),
         }
     }
 
@@ -929,17 +909,17 @@ impl AppSink {
         }
     }
 
-    /// Release the hidden View while keeping the process-lifetime Renderer.
-    /// The next lookup calls `ensure_host()` and creates a fresh View.
+    /// Release the hidden WebView2 controller and its browser-side page state.
+    /// The next lookup calls `ensure_host()` and creates a fresh WebView2 host.
     fn destroy_host_view(&mut self, reason: &'static str) {
-        let Some(host) = self.host.as_mut() else { return; };
-        if !host.has_view() { return; }
+        let Some(mut host) = self.host.take() else { return; };
         let (ws_before, priv_before) = process_memory_mb();
-        host.destroy_view();
+        host.set_visible(false);
+        drop(host);
         let (ws_after, priv_after) = process_memory_mb();
         tracing::info!(
             ws_before, ws_after, priv_before, priv_after, reason,
-            "destroyed Ultralight view"
+            "destroyed WebView2 host"
         );
         self.web_visible = false;
         self.force_full_paint = true;
@@ -1334,11 +1314,10 @@ impl AppSink {
         }
         if let Some(host) = self.host.as_mut() {
             apply_view_metrics(host, &self.config, self.dpi, self.main_mode);
-            self.suppress_url_echo = if self.doc_url.is_empty() {
-                None
-            } else {
-                Some((self.doc_url.clone(), Instant::now() + Duration::from_millis(500)))
-            };
+            // WebView2 only navigates to its virtual origin; dictionary link
+            // URLs arrive through NavigationStarting instead of as a stale
+            // page-load echo, so there is nothing to suppress here.
+            self.suppress_url_echo = None;
             host.load_html_with_url(&html, PAGE_URL);
             host.set_visible(true);
             // Rasterize immediately so the first WM_PAINT presents the new
@@ -2744,8 +2723,8 @@ fn online_from_value(engine: &win_shell::OnlineEngineValue) -> extras::online::E
     }
 }
 
-impl EventSink for AppSink {
-    fn on_event(&mut self, event: ShellEvent) {
+impl AppSink {
+    fn dispatch_event(&mut self, event: ShellEvent) {
         match event {
             ShellEvent::DoubleCopy { text, cursor } => {
                 tracing::debug!(?cursor, "double Ctrl+C");
@@ -3186,6 +3165,43 @@ impl EventSink for AppSink {
                     host.on_win32_message(msg, wparam, lparam);
                 }
             }
+        }
+    }
+}
+
+impl EventSink for AppSink {
+    fn on_event(&mut self, event: ShellEvent) {
+        // WebView2 host creation (wry) pumps Win32 messages synchronously until
+        // the environment/controller completes. Queue any re-entrant Shell
+        // events instead of mutating AppSink while the outer dispatch is in
+        // progress, then drain them in order once the current event finishes.
+        if self.in_event {
+            // Repaint carries a BeginPaint HDC that is only valid inside the
+            // nested wndproc call; drop it here and let the outer event's
+            // InvalidateRect produce a fresh paint after WebHost::new returns.
+            if !matches!(event, ShellEvent::Repaint { .. }) {
+                self.pending_events.push_back(event);
+            }
+            return;
+        }
+        self.in_event = true;
+        let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.dispatch_event(event);
+        }));
+        self.in_event = false;
+        let mut panic_payload = first.err();
+        while let Some(queued) = self.pending_events.pop_front() {
+            self.in_event = true;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.dispatch_event(queued);
+            }));
+            self.in_event = false;
+            if result.is_err() && panic_payload.is_none() {
+                panic_payload = result.err();
+            }
+        }
+        if let Some(payload) = panic_payload {
+            std::panic::resume_unwind(payload);
         }
     }
 
@@ -4109,13 +4125,13 @@ fn main() -> anyhow::Result<()> {
     let (translate_result_tx, translate_result_rx) = unbounded::<TranslateResult>();
     let (ocr_req_tx, ocr_req_rx) = unbounded::<OcrRequest>();
     let (ocr_res_tx, ocr_res_rx) = unbounded::<OcrResult>();
-    let url_rx = ul_host::subscribe_urls();
-    let sound_rx = ul_host::subscribe_sounds();
-    let selection_rx = ul_host::subscribe_selections();
-    // Bridge callbacks (URL changes, dictionary JS audio, context-menu
-    // selection) enqueue into these channels from Ultralight callbacks; post
+    let url_rx = webview2_host::subscribe_urls();
+    let sound_rx = webview2_host::subscribe_sounds();
+    let selection_rx = webview2_host::subscribe_selections();
+    // Bridge callbacks (navigation, dictionary JS audio, context-menu
+    // selection) enqueue into these channels from WebView2 callbacks; post
     // WM_APP_WAKE after each enqueue so the event-driven loop drains them.
-    ul_host::set_wake_hook(win_shell::wake);
+    webview2_host::set_wake_hook(win_shell::wake);
 
     let docs = db.list()?;
     let set = Arc::new(dict_core::open_docs(&docs).unwrap_or_else(|e| {
@@ -4124,7 +4140,6 @@ fn main() -> anyhow::Result<()> {
     }));
     let titles = set.titles();
     let dicts = Arc::new(RwLock::new(Arc::clone(&set)));
-    ul_host::set_resource_backing(Arc::new(DictBacking { dicts: Arc::clone(&dicts) }));
 
     let query_sender = query_tx.clone();
     let reload_tx = query_tx.clone();
@@ -4173,7 +4188,7 @@ fn main() -> anyhow::Result<()> {
         pronouncer: Arc::new(build_pronouncer(&config)),
         anki_client: extras::anki::Client::new(&config.anki.endpoint, None),
         config, db, dicts, titles,
-        host: None, dpi: 96,
+        host: None, in_event: false, pending_events: std::collections::VecDeque::new(), dpi: 96,
         current_word: String::new(), current_sections: Vec::new(), online_text: None,
         online_engine: None,
         online_phase: OnlinePhase::Idle, has_online_engine, online_engines,

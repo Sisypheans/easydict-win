@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 win-shell.workspace = true
-ul-host.workspace = true
+webview2-host.workspace = true
 dict-core.workspace = true
 jp-tokenizer.workspace = true
 ocr.workspace = true

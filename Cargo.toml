@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/ultralight2-sys",
     "crates/ul-host",
+    "crates/webview2-host",
     "crates/win-shell",
     "crates/dict-core",
     "crates/jp-tokenizer",
@@ -25,6 +26,7 @@ repository = "local"
 # Workspace-internal crates
 ultralight2-sys = { path = "crates/ultralight2-sys" }
 ul-host = { path = "crates/ul-host" }
+webview2-host = { path = "crates/webview2-host" }
 win-shell = { path = "crates/win-shell" }
 dict-core = { path = "crates/dict-core" }
 jp-tokenizer = { path = "crates/jp-tokenizer" }
