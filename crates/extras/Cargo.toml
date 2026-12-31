@@ -24,3 +24,4 @@ rustls.workspace = true
 webpki-roots.workspace = true
 time.workspace = true
 windows-sys.workspace = true
+windows.workspace = true

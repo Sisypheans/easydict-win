@@ -117,10 +117,13 @@ const PAGE_AUDIO: u8 = 4;
 const PAGE_NETWORK: u8 = 5;
 const PAGE_ANKI: u8 = 6;
 const PAGE_LANGUAGE: u8 = 7;
+const PAGE_PROXY: u8 = 8;
 
 /// Sidebar order (index -> `Control::page`). The popup-information page was
 /// removed because it had no editable settings.
-const PAGE_ORDER: [u8; 6] = [PAGE_DICT, PAGE_GENERAL, PAGE_AUDIO, PAGE_NETWORK, PAGE_ANKI, PAGE_LANGUAGE];
+const PAGE_ORDER: [u8; 7] = [
+    PAGE_DICT, PAGE_GENERAL, PAGE_AUDIO, PAGE_NETWORK, PAGE_ANKI, PAGE_LANGUAGE, PAGE_PROXY,
+];
 /// Logical layout: existing page controls are translated by this offset to
 /// make room for the custom sidebar and the page header.
 const CONTENT_DX: i32 = 208;
@@ -312,6 +315,10 @@ struct State {
     rows: Vec<DictRow>,
     operations: Vec<DictionaryOp>,
     values: SettingsValues,
+    /// Checked state for owner-drawn toggle buttons. BS_OWNERDRAW buttons do
+    /// not keep a native BM_SETCHECK state, so the checked bit lives in our
+    /// state model, matching iced's state -> view -> message loop.
+    toggles: BTreeMap<u16, bool>,
     active_page: u8,
     selected_lang: Option<String>,
     online_selected: Option<usize>,
@@ -413,12 +420,22 @@ pub fn show_settings(
         values.tts_languages.get(&engine).and_then(|l| l.first().cloned())
     };
     let online_selected = (!values.online_engines.is_empty()).then_some(0);
+    let toggles = BTreeMap::from([
+        (ID_WARMUP, values.warm_up_renderer),
+        (ID_AUTOSTART, values.autostart),
+        (ID_ANKI_ENABLED, values.anki_enabled),
+        (ID_AUTO_PRONOUNCE, values.auto_pronounce),
+        (ID_ANKI_PHONETIC, values.anki_show_phonetic_on_front),
+        (ID_ANKI_SENTENCE, values.anki_show_sentence_on_front),
+        (ID_ANKI_AUDIO, values.anki_speak_on_front),
+    ]);
     let state = Box::into_raw(Box::new(State {
         window: SharedHwnd(hwnd),
         controls,
         rows,
         operations: Vec::new(),
         values,
+        toggles,
         active_page: 0,
         selected_lang,
         online_selected,
@@ -579,9 +596,10 @@ fn page_title(index: u8) -> &'static str {
         0 => t.tab_dictionaries,
         1 => t.tab_general,
         2 => t.tab_audio,
-        3 => t.tab_network,
+        3 => t.tab_translate,
         4 => t.tab_anki,
-        _ => t.tab_language,
+        5 => t.tab_language,
+        _ => t.tab_proxy,
     }
 }
 
@@ -651,81 +669,83 @@ fn create_controls(
     add!(out, parent, instance, font, "EDIT", &values.ocr_hotkey, edit_style, ID_OCR_HOTKEY, PAGE_GENERAL, 400, 410, 180, 30);
     button(&mut out, parent, instance, font, ID_OCR_BIND, t.btn_bind_hotkey, PAGE_GENERAL, 590, 410, 114, 30);
 
-    // Page 4: audio / TTS. Engine-specific fields are hidden unless that engine
-    // is selected (Android TtsSettingsActivity shows localEngineRow only for
-    // Local, baiduKeysRow only for Baidu, nothing for Microsoft).
-    check(&mut out, parent, instance, font, ID_AUTO_PRONOUNCE, t.chk_auto_pronounce, values.auto_pronounce, PAGE_AUDIO, 36, 72, 668, 24);
-    label(&mut out, parent, instance, font, t.lbl_volume, PAGE_AUDIO, 36, 108, 80, 24);
-    add!(out, parent, instance, font, "EDIT", &values.volume_percent.to_string(), edit_style, ID_VOLUME, PAGE_AUDIO, 122, 104, 72, 30);
+    // Page 3: audio / TTS. Grouped cards mirror WinUI's SettingsCard pattern:
+    // playback actions, engine selection + selected-engine configuration, then
+    // per-language list + tuning. Engine-specific fields are hidden unless that
+    // engine is selected (Android TtsSettingsActivity shows localEngineRow only
+    // for Local, baiduKeysRow only for Baidu, nothing for Microsoft).
+    check(&mut out, parent, instance, font, ID_AUTO_PRONOUNCE, t.chk_auto_pronounce, values.auto_pronounce, PAGE_AUDIO, 36, 64, 668, 24);
+    label(&mut out, parent, instance, font, t.lbl_volume, PAGE_AUDIO, 36, 96, 84, 24);
+    add!(out, parent, instance, font, "EDIT", &values.volume_percent.to_string(), edit_style, ID_VOLUME, PAGE_AUDIO, 132, 92, 72, 30);
 
-    label(&mut out, parent, instance, font, t.lbl_tts_engines, PAGE_AUDIO, 36, 146, 360, 22);
-    list(&mut out, parent, instance, font, ID_TTS_ENGINE_LIST, PAGE_AUDIO, 36, 168, 340, 138);
-    button(&mut out, parent, instance, font, ID_TTS_ENGINE_UP, t.btn_up, PAGE_AUDIO, 36, 314, 166, 30);
-    button(&mut out, parent, instance, font, ID_TTS_ENGINE_DOWN, t.btn_down, PAGE_AUDIO, 210, 314, 166, 30);
+    label(&mut out, parent, instance, font, t.lbl_tts_engines, PAGE_AUDIO, 36, 152, 500, 22);
+    list(&mut out, parent, instance, font, ID_TTS_ENGINE_LIST, PAGE_AUDIO, 36, 180, 320, 128);
+    button(&mut out, parent, instance, font, ID_TTS_ENGINE_UP, t.btn_up, PAGE_AUDIO, 36, 314, 155, 30);
+    button(&mut out, parent, instance, font, ID_TTS_ENGINE_DOWN, t.btn_down, PAGE_AUDIO, 201, 314, 155, 30);
 
-    // Local engine panel.
+    // Selected-engine configuration, top-aligned with the engine list.
     add!(out, parent, instance, font, "STATIC", t.lbl_local_voice, WS_CHILD | WS_VISIBLE,
-        ID_TTS_LOCAL_LABEL, PAGE_AUDIO, 36, 358, 90, 24);
-    picker(&mut out, parent, instance, font, ID_TTS_LOCAL_VOICE, PAGE_AUDIO, 132, 354, 244, 30);
-    // Baidu panel.
+        ID_TTS_LOCAL_LABEL, PAGE_AUDIO, 384, 184, 96, 24);
+    picker(&mut out, parent, instance, font, ID_TTS_LOCAL_VOICE, PAGE_AUDIO, 484, 180, 220, 30);
     add!(out, parent, instance, font, "STATIC", t.lbl_baidu_key, WS_CHILD | WS_VISIBLE,
-        ID_TTS_BAIDU_KEY_LABEL, PAGE_AUDIO, 36, 356, 90, 24);
+        ID_TTS_BAIDU_KEY_LABEL, PAGE_AUDIO, 384, 184, 96, 24);
     add!(out, parent, instance, font, "EDIT", &values.tts_baidu_api_key, edit_style,
-        ID_TTS_BAIDU_KEY, PAGE_AUDIO, 132, 352, 244, 30);
+        ID_TTS_BAIDU_KEY, PAGE_AUDIO, 484, 180, 220, 30);
     add!(out, parent, instance, font, "STATIC", t.lbl_baidu_secret, WS_CHILD | WS_VISIBLE,
-        ID_TTS_BAIDU_SECRET_LABEL, PAGE_AUDIO, 36, 394, 90, 24);
+        ID_TTS_BAIDU_SECRET_LABEL, PAGE_AUDIO, 384, 232, 96, 24);
     add!(out, parent, instance, font, "EDIT", &values.tts_baidu_secret_key, edit_style,
-        ID_TTS_BAIDU_SECRET, PAGE_AUDIO, 132, 390, 244, 30);
+        ID_TTS_BAIDU_SECRET, PAGE_AUDIO, 484, 228, 220, 30);
     add!(out, parent, instance, font, "STATIC", t.lbl_baidu_per, WS_CHILD | WS_VISIBLE,
-        ID_TTS_BAIDU_PER_LABEL, PAGE_AUDIO, 36, 432, 90, 24);
+        ID_TTS_BAIDU_PER_LABEL, PAGE_AUDIO, 384, 280, 96, 24);
     add!(out, parent, instance, font, "EDIT", &values.tts_baidu_per.to_string(), edit_style,
-        ID_TTS_BAIDU_PER, PAGE_AUDIO, 132, 428, 100, 30);
-    // Microsoft panel.
+        ID_TTS_BAIDU_PER, PAGE_AUDIO, 484, 276, 120, 30);
     add!(out, parent, instance, font, "STATIC", t.tts_no_extra_config, WS_CHILD | WS_VISIBLE,
-        ID_TTS_EXTRA_HINT, PAGE_AUDIO, 36, 356, 340, 24);
+        ID_TTS_EXTRA_HINT, PAGE_AUDIO, 384, 184, 320, 24);
 
-    // Right column: per-engine language list and tuning.
-    label(&mut out, parent, instance, font, t.lbl_tts_languages, PAGE_AUDIO, 404, 146, 300, 22);
-    list(&mut out, parent, instance, font, ID_TTS_LANG_LIST, PAGE_AUDIO, 404, 168, 300, 104);
-    picker(&mut out, parent, instance, font, ID_TTS_LANG_ADD_PICK, PAGE_AUDIO, 404, 282, 124, 30);
-    button(&mut out, parent, instance, font, ID_TTS_LANG_ADD, t.btn_add, PAGE_AUDIO, 534, 282, 56, 30);
-    button(&mut out, parent, instance, font, ID_TTS_LANG_REMOVE, t.btn_remove, PAGE_AUDIO, 596, 282, 56, 30);
-    label(&mut out, parent, instance, font, t.lbl_rate, PAGE_AUDIO, 404, 326, 44, 24);
-    add!(out, parent, instance, font, "EDIT", "1.0", edit_style, ID_TTS_RATE, PAGE_AUDIO, 452, 322, 64, 30);
-    label(&mut out, parent, instance, font, t.lbl_pitch, PAGE_AUDIO, 524, 326, 44, 24);
-    add!(out, parent, instance, font, "EDIT", "1.0", edit_style, ID_TTS_PITCH, PAGE_AUDIO, 572, 322, 64, 30);
-    button(&mut out, parent, instance, font, ID_TTS_PREVIEW, t.btn_preview, PAGE_AUDIO, 648, 322, 56, 30);
-    label(&mut out, parent, instance, font, t.hint_tts_scale, PAGE_AUDIO, 404, 360, 300, 44);
+    // Per-engine enabled languages and tuning.
+    label(&mut out, parent, instance, font, t.lbl_tts_languages, PAGE_AUDIO, 36, 376, 320, 22);
+    list(&mut out, parent, instance, font, ID_TTS_LANG_LIST, PAGE_AUDIO, 36, 406, 320, 86);
+    picker(&mut out, parent, instance, font, ID_TTS_LANG_ADD_PICK, PAGE_AUDIO, 36, 498, 132, 30);
+    button(&mut out, parent, instance, font, ID_TTS_LANG_ADD, t.btn_add, PAGE_AUDIO, 176, 498, 66, 30);
+    button(&mut out, parent, instance, font, ID_TTS_LANG_REMOVE, t.btn_remove, PAGE_AUDIO, 248, 498, 72, 30);
+    label(&mut out, parent, instance, font, t.lbl_rate, PAGE_AUDIO, 384, 380, 40, 24);
+    add!(out, parent, instance, font, "EDIT", "1.0", edit_style, ID_TTS_RATE, PAGE_AUDIO, 428, 376, 64, 30);
+    label(&mut out, parent, instance, font, t.lbl_pitch, PAGE_AUDIO, 504, 380, 40, 24);
+    add!(out, parent, instance, font, "EDIT", "1.0", edit_style, ID_TTS_PITCH, PAGE_AUDIO, 548, 376, 64, 30);
+    button(&mut out, parent, instance, font, ID_TTS_PREVIEW, t.btn_preview, PAGE_AUDIO, 622, 376, 82, 30);
+    label(&mut out, parent, instance, font, t.hint_tts_scale, PAGE_AUDIO, 384, 420, 316, 44);
 
-    // Page 5: network + online translation engines.
-    label(&mut out, parent, instance, font, t.lbl_proxy, PAGE_NETWORK, 36, 72, 180, 22);
-    add!(out, parent, instance, font, "EDIT", &values.proxy, edit_style, ID_PROXY, PAGE_NETWORK, 36, 96, 668, 30);
-    label(&mut out, parent, instance, font, t.lbl_online_engines, PAGE_NETWORK, 36, 138, 620, 22);
-    list(&mut out, parent, instance, font, ID_ONLINE_LIST, PAGE_NETWORK, 36, 162, 236, 356);
-    for (i, (id, text)) in [
-        (ID_ONLINE_UP, t.btn_up), (ID_ONLINE_DOWN, t.btn_down),
-        (ID_ONLINE_ADD_INDEX, t.btn_add_index), (ID_ONLINE_ADD_DEEPSEEK, t.btn_add_deepseek),
-        (ID_ONLINE_REMOVE, t.btn_remove),
-    ].iter().enumerate() {
-        button(&mut out, parent, instance, font, *id, text, PAGE_NETWORK, 282, 162 + 38 * i as i32, 110, 30);
-    }
-    label(&mut out, parent, instance, font, t.lbl_online_name, PAGE_NETWORK, 408, 166, 64, 24);
-    add!(out, parent, instance, font, "EDIT", "", edit_style, ID_ONLINE_NAME, PAGE_NETWORK, 478, 162, 226, 30);
-    label(&mut out, parent, instance, font, t.lbl_online_api_base, PAGE_NETWORK, 408, 202, 64, 24);
-    add!(out, parent, instance, font, "EDIT", "", edit_style, ID_ONLINE_API_BASE, PAGE_NETWORK, 478, 198, 226, 30);
-    label(&mut out, parent, instance, font, t.lbl_online_api_key, PAGE_NETWORK, 408, 238, 64, 24);
-    add!(out, parent, instance, font, "EDIT", "", edit_style, ID_ONLINE_API_KEY, PAGE_NETWORK, 478, 234, 226, 30);
-    label(&mut out, parent, instance, font, t.lbl_online_model, PAGE_NETWORK, 408, 274, 64, 24);
-    add!(out, parent, instance, font, "EDIT", "", edit_style, ID_ONLINE_MODEL, PAGE_NETWORK, 478, 270, 190, 30);
-    picker(&mut out, parent, instance, font, ID_ONLINE_MODEL_PICK, PAGE_NETWORK, 672, 270, 32, 30);
-    label(&mut out, parent, instance, font, t.lbl_online_temp, PAGE_NETWORK, 408, 310, 56, 24);
-    add!(out, parent, instance, font, "EDIT", "0.3", edit_style, ID_ONLINE_TEMP, PAGE_NETWORK, 466, 306, 62, 30);
-    label(&mut out, parent, instance, font, t.lbl_online_max_tokens, PAGE_NETWORK, 550, 310, 92, 24);
-    add!(out, parent, instance, font, "EDIT", "512", edit_style, ID_ONLINE_MAX_TOKENS, PAGE_NETWORK, 644, 306, 60, 30);
-    label(&mut out, parent, instance, font, t.lbl_online_prompt, PAGE_NETWORK, 408, 344, 120, 24);
+    // Page 4: online translation engines. Two clean columns: list + toolbar
+    // on the left, editable engine fields on the right.
+    label(&mut out, parent, instance, font, t.lbl_online_engines, PAGE_NETWORK, 36, 72, 660, 22);
+    list(&mut out, parent, instance, font, ID_ONLINE_LIST, PAGE_NETWORK, 36, 102, 260, 300);
+    button(&mut out, parent, instance, font, ID_ONLINE_UP, t.btn_up, PAGE_NETWORK, 36, 410, 125, 30);
+    button(&mut out, parent, instance, font, ID_ONLINE_DOWN, t.btn_down, PAGE_NETWORK, 171, 410, 125, 30);
+    button(&mut out, parent, instance, font, ID_ONLINE_ADD_INDEX, t.btn_add_index, PAGE_NETWORK, 36, 446, 125, 30);
+    button(&mut out, parent, instance, font, ID_ONLINE_ADD_DEEPSEEK, t.btn_add_deepseek, PAGE_NETWORK, 171, 446, 125, 30);
+    button(&mut out, parent, instance, font, ID_ONLINE_REMOVE, t.btn_remove, PAGE_NETWORK, 36, 482, 260, 30);
+
+    label(&mut out, parent, instance, font, t.lbl_online_name, PAGE_NETWORK, 328, 100, 200, 20);
+    add!(out, parent, instance, font, "EDIT", "", edit_style, ID_ONLINE_NAME, PAGE_NETWORK, 328, 122, 376, 30);
+    label(&mut out, parent, instance, font, t.lbl_online_api_base, PAGE_NETWORK, 328, 160, 200, 20);
+    add!(out, parent, instance, font, "EDIT", "", edit_style, ID_ONLINE_API_BASE, PAGE_NETWORK, 328, 182, 376, 30);
+    label(&mut out, parent, instance, font, t.lbl_online_api_key, PAGE_NETWORK, 328, 220, 200, 20);
+    add!(out, parent, instance, font, "EDIT", "", edit_style, ID_ONLINE_API_KEY, PAGE_NETWORK, 328, 242, 376, 30);
+    label(&mut out, parent, instance, font, t.lbl_online_model, PAGE_NETWORK, 328, 280, 200, 20);
+    add!(out, parent, instance, font, "EDIT", "", edit_style, ID_ONLINE_MODEL, PAGE_NETWORK, 328, 302, 340, 30);
+    picker(&mut out, parent, instance, font, ID_ONLINE_MODEL_PICK, PAGE_NETWORK, 672, 302, 32, 30);
+    label(&mut out, parent, instance, font, t.lbl_online_temp, PAGE_NETWORK, 328, 340, 100, 20);
+    add!(out, parent, instance, font, "EDIT", "0.3", edit_style, ID_ONLINE_TEMP, PAGE_NETWORK, 328, 362, 80, 30);
+    label(&mut out, parent, instance, font, t.lbl_online_max_tokens, PAGE_NETWORK, 440, 340, 140, 20);
+    add!(out, parent, instance, font, "EDIT", "512", edit_style, ID_ONLINE_MAX_TOKENS, PAGE_NETWORK, 440, 362, 84, 30);
+    label(&mut out, parent, instance, font, t.lbl_online_prompt, PAGE_NETWORK, 328, 402, 120, 22);
     add!(out, parent, instance, font, "EDIT", "",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE as u32 | ES_AUTOVSCROLL_U | ES_WANTRETURN,
-        ID_ONLINE_PROMPT, PAGE_NETWORK, 408, 368, 296, 150);
+        ID_ONLINE_PROMPT, PAGE_NETWORK, 328, 426, 376, 100);
+
+    // Page 7: HTTP(S) proxy only; lives on its own tab at the end.
+    label(&mut out, parent, instance, font, t.lbl_proxy, PAGE_PROXY, 36, 76, 400, 22);
+    add!(out, parent, instance, font, "EDIT", &values.proxy, edit_style, ID_PROXY, PAGE_PROXY, 36, 102, 660, 30);
 
     // Page 6: AnkiConnect + card style.
     check(&mut out, parent, instance, font, ID_ANKI_ENABLED, t.chk_enable_anki, values.anki_enabled, PAGE_ANKI, 36, 72, 668, 24);
@@ -938,13 +958,10 @@ fn picker_apply_result(hwnd: HWND, id: u16, index: usize) {
     }
 }
 fn check(out: &mut Vec<Control>, parent: HWND, instance: HINSTANCE, font: HGDIOBJ,
-         id: u16, text: &str, checked: bool, page: u8, x: i32, y: i32, w: i32, h: i32) {
-    add!(out, parent, instance, font, "BUTTON", text, WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX_U, id, page, x, y, w, h);
-    if checked {
-        if let Some(hwnd) = out.iter().find(|c| c.id == id).map(|c| c.hwnd.0) {
-            unsafe { SendMessageW(hwnd, BM_SETCHECK, BST_CHECKED, 0) };
-        }
-    }
+         id: u16, text: &str, _checked: bool, page: u8, x: i32, y: i32, w: i32, h: i32) {
+    // Create directly as BS_OWNERDRAW; the checked value is stored in State
+    // rather than in the native button (see `toggles`).
+    add!(out, parent, instance, font, "BUTTON", text, WS_CHILD | WS_VISIBLE | (BS_OWNERDRAW as u32), id, page, x, y, w, h);
 }
 
 /// ShowWindow can synchronously dispatch WM_COMMAND / WM_NOTIFY back into
@@ -1109,7 +1126,7 @@ fn set_text(hwnd: HWND, id: u16, text: &str) {
 fn number_of(hwnd: HWND, id: u16) -> u32 { text_of(hwnd, id).trim().parse().unwrap_or(0) }
 
 fn checked(hwnd: HWND, id: u16) -> bool {
-    unsafe { SendMessageW(control_hwnd(hwnd, id), BM_GETCHECK, 0, 0) == BST_CHECKED as isize }
+    with_state(hwnd, |s| s.toggles.get(&id).copied()).flatten().unwrap_or(false)
 }
 
 fn fmt_num(v: f32) -> String {
@@ -1170,30 +1187,48 @@ fn refresh_tts_engine_list(hwnd: HWND) {
     fill_list(list, &labels, selected);
 }
 
-fn local_language_supported(tag: &str, voices: &[LocalVoiceOption], selected_voice: &str) -> bool {
-    if voices.is_empty() { return true; }
-    let base = tag.split('-').next().unwrap_or(tag).to_ascii_lowercase();
-    if selected_voice.is_empty() {
-        voices.iter().any(|v| v.culture.split('-').next().unwrap_or("").eq_ignore_ascii_case(&base))
-    } else {
-        voices.iter().filter(|v| v.name == selected_voice)
-            .any(|v| v.culture.split('-').next().unwrap_or("").eq_ignore_ascii_case(&base))
+fn voice_name_matches(listed: &str, selected: &str) -> bool {
+    if listed.eq_ignore_ascii_case(selected) { return true; }
+    // Saved SAPI desktop names carry a " Desktop" suffix; WinRT OneCore
+    // voices expose the same display name without it.
+    selected.strip_suffix(" Desktop")
+        .map(|name| listed.eq_ignore_ascii_case(name))
+        .unwrap_or(false)
+}
+
+/// Languages advertised by the installed WinRT voices, instead of filtering a
+/// hard-coded catalog. When a specific voice is selected only its culture is
+/// selectable; the default voice exposes every installed voice language.
+fn local_languages(values: &SettingsValues) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::new();
+    for voice in &values.local_voices {
+        if !values.tts_local_engine.is_empty()
+            && !voice_name_matches(&voice.name, &values.tts_local_engine)
+        {
+            continue;
+        }
+        let culture = voice.culture.trim();
+        if culture.is_empty() { continue; }
+        if !tags.iter().any(|tag| tag.eq_ignore_ascii_case(culture)) {
+            tags.push(culture.to_string());
+        }
     }
+    tags
 }
 
 fn available_languages(engine: &str, values: &SettingsValues) -> Vec<String> {
     let enabled = values.tts_languages.get(engine).cloned().unwrap_or_default();
-    values.language_catalog.iter().filter(|tag| {
-        if enabled.iter().any(|e| e.eq_ignore_ascii_case(tag)) { return false; }
-        match engine {
-            "baidu" => {
-                let base = tag.split('-').next().unwrap_or(tag).to_ascii_lowercase();
-                base == "zh" || base == "en"
-            }
-            "local" => local_language_supported(tag, &values.local_voices, &values.tts_local_engine),
-            _ => true,
-        }
-    }).cloned().collect()
+    let candidates: Vec<String> = match engine {
+        "baidu" => values.language_catalog.iter().filter(|tag| {
+            let base = tag.split('-').next().unwrap_or(tag).to_ascii_lowercase();
+            base == "zh" || base == "en"
+        }).cloned().collect(),
+        "local" => local_languages(values),
+        _ => values.language_catalog.clone(),
+    };
+    candidates.into_iter().filter(|tag| {
+        !enabled.iter().any(|e| e.eq_ignore_ascii_case(tag))
+    }).collect()
 }
 
 fn refresh_tts_langs(hwnd: HWND) {
@@ -1237,7 +1272,7 @@ fn load_tts_fields(hwnd: HWND) {
     let mut voice_index = 0usize;
     for (i, v) in voices.iter().enumerate() {
         voice_items.push(format!("{} ({})", v.name, v.culture));
-        if v.name == voice_name {
+        if voice_name_matches(&v.name, &voice_name) {
             voice_index = i + 1;
         }
     }
@@ -2337,6 +2372,15 @@ unsafe fn draw_tts_lang_row(d: &DRAWITEMSTRUCT, p: &Palette) {
 
 unsafe fn draw_toggle(hdc: HDC, rc: RECT, checked: bool, p: &Palette, font: HFONT, text: &str, disabled: bool, hovered: bool) {
     unsafe {
+        // Hover only highlights the row background; the toggler itself keeps
+        // the same track/thumb colors so rapidly moving the cursor cannot make
+        // the switch flicker.
+        let base = CreateSolidBrush(p.card_bg);
+        FillRect(hdc, &rc, base);
+        DeleteObject(base as HGDIOBJ);
+        if hovered && !disabled {
+            gdi_round_rect(hdc, rc.left, rc.top, rc.right, rc.bottom, s(6), Some(p.row_hover), None);
+        }
         let label_rc = RECT { left: rc.left + s(4), top: rc.top, right: rc.right - s(54), bottom: rc.bottom };
         let color = if disabled { p.muted } else { p.text };
         gdi_text(hdc, text, label_rc, color, font, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
@@ -2348,7 +2392,7 @@ unsafe fn draw_toggle(hdc: HDC, rc: RECT, checked: bool, p: &Palette, font: HFON
             right: rc.right,
             bottom: rc.top + (rc.bottom - rc.top - th) / 2 + th,
         };
-        ui::draw_toggle(hdc, tr, checked, p, hovered, disabled);
+        ui::draw_toggle(hdc, tr, checked, p, false, disabled);
     }
 }
 
@@ -2402,7 +2446,7 @@ unsafe fn draw_owner_button(d: &DRAWITEMSTRUCT, p: &Palette) -> bool {
         let pressed = d.itemState & (ODS_SELECTED as u32) != 0;
         let disabled = d.itemState & (ODS_DISABLED as u32) != 0;
         if is_toggle_id(id) {
-            let is_checked = SendMessageW(hwnd, BM_GETCHECK, 0, 0) as usize == BST_CHECKED;
+            let is_checked = with_state(parent, |s| s.toggles.get(&id).copied()).flatten().unwrap_or(false);
             draw_toggle(d.hDC, d.rcItem, is_checked, p, font, &text, disabled, hovered);
             return true;
         }
@@ -2510,10 +2554,15 @@ unsafe fn paint_shell(hwnd: HWND) {
                 card(204, 236, 912, 312);
                 card(204, 318, 912, 504);
             }
-            PAGE_AUDIO => card(204, 100, 912, 584),
+            PAGE_AUDIO => {
+                card(204, 100, 912, 174);
+                card(204, 182, 912, 398);
+                card(204, 406, 912, 584);
+            }
             PAGE_NETWORK => card(204, 100, 912, 584),
             PAGE_ANKI => card(204, 100, 912, 554),
             PAGE_LANGUAGE => card(204, 100, 912, 244),
+            PAGE_PROXY => card(204, 100, 912, 200),
             _ => {}
         }
         // Rounded field frames behind EDIT / LISTBOX children. iced text_input
@@ -2640,11 +2689,24 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRES
                 SetBkMode(hdc, TRANSPARENT as i32);
                 if brush.is_null() { DefWindowProcW(hwnd, msg, wparam, lparam) } else { brush as LRESULT }
             }
-            WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN => {
+            WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
                 let hdc = wparam as HDC;
                 let (text, bg, brush) = with_state(hwnd, |s| {
                     let p = Palette::new(s.dark);
                     (p.text, p.input_bg, s.input_brush)
+                }).unwrap_or((0, 0, ptr::null_mut()));
+                SetTextColor(hdc, text);
+                SetBkColor(hdc, bg);
+                if brush.is_null() { DefWindowProcW(hwnd, msg, wparam, lparam) } else { brush as LRESULT }
+            }
+            WM_CTLCOLORBTN => {
+                // Owner-drawn buttons/pickers/toggles sit on the page card;
+                // erasing them with the card brush avoids a one-frame flash
+                // when hover state toggles.
+                let hdc = wparam as HDC;
+                let (text, bg, brush) = with_state(hwnd, |s| {
+                    let p = Palette::new(s.dark);
+                    (p.text, p.card_bg, s.card_brush)
                 }).unwrap_or((0, 0, ptr::null_mut()));
                 SetTextColor(hdc, text);
                 SetBkColor(hdc, bg);
@@ -2744,8 +2806,10 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRES
                 if !UPDATING.load(Ordering::Relaxed) && is_toggle_id(id) && code == 0 {
                     let h = control_hwnd(hwnd, id);
                     if !h.is_null() {
-                        let cur = SendMessageW(h, BM_GETCHECK, 0, 0) as usize == BST_CHECKED;
-                        SendMessageW(h, BM_SETCHECK, if cur { 0 } else { BST_CHECKED }, 0);
+                        with_state(hwnd, |s| {
+                            let value = s.toggles.entry(id).or_insert(false);
+                            *value = !*value;
+                        });
                         InvalidateRect(h, ptr::null(), 0);
                         if id == ID_WARMUP { sync_renderer_controls(hwnd); }
                     }

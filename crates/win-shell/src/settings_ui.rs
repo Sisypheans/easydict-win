@@ -304,23 +304,13 @@ pub unsafe fn draw_toggle(
         let track = if disabled {
             if checked { p.toggle_off } else { p.progress_bg }
         } else if checked {
-            // iced keeps the primary track unchanged while hovered; only the
-            // foreground thumb switches to 50% alpha.
             p.primary
-        } else if hovered {
-            p.toggle_off_hover
         } else {
             p.toggle_off
         };
         let kx = if checked { tr.right - th + pad } else { tr.left + pad };
         let ky = tr.top + pad;
-        let knob = if disabled {
-            p.muted
-        } else if hovered && checked {
-            blend(p.white, track, 0.5)
-        } else {
-            p.white
-        };
+        let knob = if disabled { p.muted } else { p.white };
         // The rounded track corner at (left, top) exposes the underlying row
         // background; fill the offscreen bitmap with that colour so the
         // downscaled edges blend into it instead of a hardcoded colour.

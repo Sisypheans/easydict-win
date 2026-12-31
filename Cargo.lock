@@ -701,6 +701,7 @@ dependencies = [
  "tungstenite",
  "ureq",
  "webpki-roots 1.0.12",
+ "windows",
  "windows-sys 0.101.0",
 ]
 

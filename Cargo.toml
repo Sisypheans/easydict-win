@@ -45,6 +45,7 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
@@ -64,6 +65,14 @@ windows-sys = { version = "0.101.0", features = [
 windows-bindgen = "0.104.0"
 bindgen = "0.73.2"
 libloading = "0.9.1"
+# WinRT projection for local TTS (SpeechSynthesizer); Win32 stays on windows-sys.
+windows = { version = "0.62.2", features = [
+    "Foundation",
+    "Globalization",
+    "Media_Core",
+    "Media_SpeechSynthesis",
+    "Storage_Streams",
+] }
 
 # Dictionary parsing and Japanese tokenization
 mdictlib = { version = "0.2.8", features = ["lzo"] }
