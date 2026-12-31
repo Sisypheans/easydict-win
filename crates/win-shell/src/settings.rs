@@ -23,7 +23,7 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::Dialogs::*;
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, WM_MOUSELEAVE};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -462,7 +462,7 @@ fn defaults() -> SettingsValues {
     SettingsValues {
         double_click_window_ms: 500, zoom_percent: 100, autostart: true,
         renderer_idle_timeout_seconds: 300,
-        warm_up_renderer: false, theme_mode: "system".into(),
+        warm_up_renderer: true, theme_mode: "system".into(),
         quick_hotkey: "Ctrl+Ctrl+C".into(), main_hotkey: "Ctrl+Alt+Q".into(),
         ocr_hotkey: "Ctrl+Shift+Q".into(),
         proxy: String::new(), anki_endpoint: String::new(),
@@ -2698,14 +2698,22 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRES
                     let mut pt: POINT = std::mem::zeroed();
                     GetCursorPos(&mut pt);
                     let under = WindowFromPoint(pt);
-                    let mut is_edit = false;
+                    let mut interactive = true;
                     if !under.is_null() && IsChild(hwnd, under) != 0 {
                         let mut buf = [0u16; 16];
                         let n = GetClassNameW(under, buf.as_mut_ptr(), buf.len() as i32);
-                        is_edit = n > 0 && String::from_utf16_lossy(&buf[..n as usize])
-                            .eq_ignore_ascii_case("Edit");
+                        let cls = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+                        interactive = cls.eq_ignore_ascii_case("Edit")
+                            || cls.eq_ignore_ascii_case("Button")
+                            || cls.eq_ignore_ascii_case("ListBox")
+                            || cls.eq_ignore_ascii_case("ComboBox");
                     }
-                    if !is_edit { SetFocus(hwnd); }
+                    // Do not steal focus while an interactive child is still
+                    // processing WM_LBUTTONDOWN: doing so on a BUTTON prevents
+                    // its click from firing. Static labels are non-interactive
+                    // and can drop edit focus immediately; buttons and lists
+                    // drop it from their WM_COMMAND notification instead.
+                    if !interactive { SetFocus(hwnd); }
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
@@ -2716,6 +2724,20 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRES
             WM_COMMAND => {
                 let id = (wparam & 0xFFFF) as u16;
                 let code = ((wparam >> 16) & 0xFFFF) as usize;
+                // Button clicks / list selections: drop edit focus only after
+                // the interactive child has finished its click handling.
+                if matches!(code, 0 | 1 | 2) {
+                    let focused = GetFocus();
+                    if !focused.is_null() && focused != hwnd && IsChild(hwnd, focused) != 0 {
+                        let mut buf = [0u16; 16];
+                        let n = GetClassNameW(focused, buf.as_mut_ptr(), buf.len() as i32);
+                        if n > 0 && String::from_utf16_lossy(&buf[..n as usize])
+                            .eq_ignore_ascii_case("Edit")
+                        {
+                            SetFocus(hwnd);
+                        }
+                    }
+                }
                 // Owner-drawn checkboxes do not toggle their check state
                 // automatically; mirror a normal checkbox click first so the
                 // immediate-apply callback reads the new value.
