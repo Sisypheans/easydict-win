@@ -19,10 +19,6 @@ use std::time::{Duration, Instant};
 /// active cadence / AppCore's display timer.
 const WEB_FRAME_INTERVAL: Duration = Duration::from_millis(8);
 
-/// Trial delay: after the main window is closed to the tray, release the
-/// Ultralight View (not the Renderer) once the app has been hidden this long.
-const TRAY_VIEW_DESTROY_DELAY: Duration = Duration::from_secs(30);
-
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use dict_core::DictSource;
 use entry_render::{Providers, RenderOptions, Section, escape_html, render};
@@ -436,7 +432,6 @@ struct AppSink {
     /// Sentence context captured by WordPicker for the next Anki preview.
     pending_anki_context: Option<String>,
     active_dict: Option<u32>,
-    warmup_pending: bool,
     /// Next WM_PAINT must blit the whole surface: incremental dirty rects
     /// assume the previous frame is still on screen after a resize.
     force_full_paint: bool,
@@ -896,6 +891,10 @@ impl AppSink {
         }
     }
 
+    fn renderer_idle_timeout(&self) -> Duration {
+        Duration::from_secs(self.config.renderer_idle_timeout_seconds.max(1) as u64)
+    }
+
     fn set_web_visible(&mut self, visible: bool) {
         if self.web_visible == visible { return; }
         self.web_visible = visible;
@@ -903,11 +902,16 @@ impl AppSink {
             host.set_visible(visible);
             if !visible {
                 host.unfocus();
-                self.web_hidden_at = Some(Instant::now());
-                self.web_purged = false;
-                win_shell::wake_after(Duration::from_secs(
-                    self.config.renderer_idle_timeout_seconds as u64,
-                ));
+                if self.config.warm_up_renderer {
+                    // Warm/keep-alive mode: do not purge or terminate the
+                    // renderer while it is idle.
+                    self.web_hidden_at = None;
+                    self.web_purged = false;
+                } else {
+                    self.web_hidden_at = Some(Instant::now());
+                    self.web_purged = false;
+                    win_shell::wake_after(self.renderer_idle_timeout());
+                }
             } else {
                 self.web_hidden_at = None;
                 self.web_purged = false;
@@ -2236,6 +2240,21 @@ impl AppSink {
         {
             set_hotkeys(&self.config.quick_hotkey, &self.config.main_hotkey, &self.config.ocr_hotkey);
         }
+        if old_config.warm_up_renderer != self.config.warm_up_renderer
+            || old_config.renderer_idle_timeout_seconds != self.config.renderer_idle_timeout_seconds
+        {
+            if self.config.warm_up_renderer {
+                self.tray_view_destroy_deadline = None;
+                self.web_hidden_at = None;
+                self.web_purged = false;
+            } else if self.closed_to_tray && !self.popup_visible {
+                let delay = self.renderer_idle_timeout();
+                self.tray_view_destroy_deadline = Some(Instant::now() + delay);
+                win_shell::wake_after(delay);
+                self.web_hidden_at = Some(Instant::now());
+                self.web_purged = false;
+            }
+        }
         let new_theme = Theme::from_mode(&self.config.theme_mode);
         if new_theme != self.theme || old_theme != self.config.theme_mode {
             self.theme = new_theme;
@@ -2782,9 +2801,13 @@ impl AppSink {
                 if was_main {
                     self.closed_to_tray = true;
                 }
-                if self.closed_to_tray {
-                    self.tray_view_destroy_deadline = Some(Instant::now() + TRAY_VIEW_DESTROY_DELAY);
-                    win_shell::wake_after(TRAY_VIEW_DESTROY_DELAY);
+                if self.closed_to_tray && !self.config.warm_up_renderer {
+                    // User-configured renderer idle timeout doubles as the
+                    // trial delay before the hidden renderer child process is
+                    // explicitly terminated.
+                    let delay = self.renderer_idle_timeout();
+                    self.tray_view_destroy_deadline = Some(Instant::now() + delay);
+                    win_shell::wake_after(delay);
                 } else {
                     self.tray_view_destroy_deadline = None;
                 }
@@ -2970,10 +2993,6 @@ impl AppSink {
                 }
                 let mut next_web_frame = false;
                 if self.popup_visible && self.web_visible && self.needs_web_view() {
-                    if self.warmup_pending && self.config.warm_up_renderer {
-                        self.ensure_host();
-                        self.warmup_pending = false;
-                    }
                     let client = popup_client_size();
                     let (vw, vh, _scale, top, left) = view_metrics(&self.config, self.dpi, client, self.main_mode);
                     if let Some(host) = self.host.as_mut() {
@@ -3009,17 +3028,19 @@ impl AppSink {
                 if next_web_frame {
                     win_shell::wake_after(WEB_FRAME_INTERVAL);
                 }
-                // Release the renderer only after the configured idle delay
-                // following the last hide, not immediately on every hide.
-                if !self.web_visible || !self.popup_visible {
+                // Release renderer idle memory only in recycle mode and only
+                // when the host is not about to be terminated by the tray
+                // countdown. Warm/keep-alive mode skips idle reclamation.
+                if self.config.warm_up_renderer {
+                    self.web_hidden_at = None;
+                    self.web_purged = false;
+                } else if !self.closed_to_tray && (!self.web_visible || !self.popup_visible) {
                     if self.web_hidden_at.is_none() {
                         self.web_hidden_at = Some(Instant::now());
                         self.web_purged = false;
                     }
                     if !self.web_purged {
-                        let timeout = Duration::from_secs(
-                            self.config.renderer_idle_timeout_seconds as u64,
-                        );
+                        let timeout = self.renderer_idle_timeout();
                         let elapsed = self.web_hidden_at.map(|t| t.elapsed()).unwrap_or_default();
                         if elapsed >= timeout {
                             if let Some(host) = self.host.as_mut() {
@@ -3042,7 +3063,8 @@ impl AppSink {
                 } else {
                     self.web_hidden_at = None;
                 }
-                // Release only the hidden View after the trial tray delay.
+                // Explicitly terminate the hidden renderer child after the
+                // configured tray delay unless warm/keep-alive mode is on.
                 // Minimized main window (closed_to_tray=false) never enters
                 // here; a visible popup also cancels the countdown.
                 if self.closed_to_tray && !self.popup_visible {
@@ -4211,7 +4233,7 @@ fn main() -> anyhow::Result<()> {
         history, history_index, main_mode: false, main_tab: MainTab::History,
         picker: None, synthetic_suggest: Vec::new(), pending_anki_context: None,
         active_dict: None,
-        warmup_pending: true, force_full_paint: true, popup_visible: false,
+        force_full_paint: true, popup_visible: false,
         last_url: String::new(), last_url_at: Instant::now(),
         doc_url: String::new(), suppress_url_echo: None,
         sidebar_scroll: 0, sidebar_hover_row: None, sidebar_hover_tab: None,

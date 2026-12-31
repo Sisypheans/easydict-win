@@ -107,7 +107,7 @@ impl Default for Config {
             zoom_percent: 100,
             autostart: true,
             renderer_idle_timeout_seconds: 300,
-            warm_up_renderer: true,
+            warm_up_renderer: false,
             // Physical popup client size, persisted after the user resizes.
             // 0 means "use the DPI-scaled design default" (first run).
             window_width: 0,

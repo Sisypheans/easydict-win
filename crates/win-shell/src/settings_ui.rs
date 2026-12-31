@@ -165,6 +165,61 @@ pub unsafe fn round_rect(
     }
 }
 
+/// Draw an iced-style 1px rounded input frame with anti-aliased corners.
+/// GDI `RoundRect` is aliased at 1x; rasterise the geometry at 4x and let
+/// `HALFTONE` area-average it down. The border and fill are drawn as two
+/// rounded rects so the border width is independent of GDI pen centering.
+pub unsafe fn draw_field_frame(
+    hdc: HDC, rc: RECT, rad: i32, fill: COLORREF, border: COLORREF, stroke: i32,
+) {
+    unsafe {
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        let stroke = stroke.max(1);
+        if w <= 0 || h <= 0 { return; }
+        let bg = GetPixel(hdc, rc.left, rc.top);
+        let bg = if bg == CLR_INVALID { fill } else { bg };
+        const SS: i32 = 4;
+        let mem = CreateCompatibleDC(hdc);
+        let bmp = CreateCompatibleBitmap(hdc, w * SS, h * SS);
+        if mem.is_null() || bmp.is_null() {
+            if !mem.is_null() { DeleteDC(mem); }
+            if !bmp.is_null() { DeleteObject(bmp as HGDIOBJ); }
+            round_rect(hdc, rc.left, rc.top, rc.right, rc.bottom, rad,
+                Some(fill), Some((stroke, border)));
+            return;
+        }
+        let old_bmp = SelectObject(mem, bmp as HGDIOBJ);
+        let all = RECT { left: 0, top: 0, right: w * SS, bottom: h * SS };
+        let bg_brush = CreateSolidBrush(bg);
+        FillRect(mem, &all, bg_brush);
+        DeleteObject(bg_brush as HGDIOBJ);
+        let old_pen = SelectObject(mem, GetStockObject(NULL_PEN));
+        let border_brush = CreateSolidBrush(border);
+        let old_brush = SelectObject(mem, border_brush as HGDIOBJ);
+        RoundRect(mem, 0, 0, w * SS, h * SS, rad * 2 * SS, rad * 2 * SS);
+        let inset = stroke * SS;
+        if w * SS > inset * 2 && h * SS > inset * 2 {
+            let inner_rad = ((rad - stroke).max(1)) * 2 * SS;
+            let fill_brush = CreateSolidBrush(fill);
+            SelectObject(mem, fill_brush as HGDIOBJ);
+            RoundRect(mem, inset, inset, w * SS - inset, h * SS - inset,
+                inner_rad, inner_rad);
+            DeleteObject(fill_brush as HGDIOBJ);
+        }
+        SelectObject(mem, old_brush);
+        SelectObject(mem, old_pen);
+        DeleteObject(border_brush as HGDIOBJ);
+        let old_mode = SetStretchBltMode(hdc, HALFTONE);
+        SetBrushOrgEx(hdc, 0, 0, ptr::null_mut());
+        StretchBlt(hdc, rc.left, rc.top, w, h, mem, 0, 0, w * SS, h * SS, SRCCOPY);
+        SetStretchBltMode(hdc, old_mode);
+        SelectObject(mem, old_bmp);
+        DeleteObject(bmp as HGDIOBJ);
+        DeleteDC(mem);
+    }
+}
+
 pub unsafe fn draw_text(
     hdc: HDC, text: &str, mut rc: RECT, color: COLORREF, font: HFONT, flags: u32,
 ) {

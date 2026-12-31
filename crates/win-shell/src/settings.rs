@@ -24,6 +24,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::Dialogs::*;
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, WM_MOUSELEAVE};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::i18n::{Lang, strings};
@@ -446,6 +447,7 @@ pub fn show_settings(
     refresh_online_list(hwnd);
     load_online_fields(hwnd);
     apply_page(hwnd, 0);
+    sync_renderer_controls(hwnd);
     unsafe {
         ShowWindow(hwnd, SW_SHOW);
         BringWindowToTop(hwnd);
@@ -460,7 +462,7 @@ fn defaults() -> SettingsValues {
     SettingsValues {
         double_click_window_ms: 500, zoom_percent: 100, autostart: true,
         renderer_idle_timeout_seconds: 300,
-        warm_up_renderer: true, theme_mode: "system".into(),
+        warm_up_renderer: false, theme_mode: "system".into(),
         quick_hotkey: "Ctrl+Ctrl+C".into(), main_hotkey: "Ctrl+Alt+Q".into(),
         ocr_hotkey: "Ctrl+Shift+Q".into(),
         proxy: String::new(), anki_endpoint: String::new(),
@@ -755,10 +757,20 @@ fn create_controls(
         let mut cls = [0u16; 32];
         let n = unsafe { GetClassNameW(h, cls.as_mut_ptr(), cls.len() as i32) };
         if n <= 0 { continue; }
-        if String::from_utf16_lossy(&cls[..n as usize]).eq_ignore_ascii_case("Button") {
+        let class_name = String::from_utf16_lossy(&cls[..n as usize]);
+        if class_name.eq_ignore_ascii_case("Button") {
             let style = unsafe { GetWindowLongPtrW(h, GWL_STYLE) } as u32;
             let new_style = (style & !(BS_TYPEMASK as u32)) | (BS_OWNERDRAW as u32);
             unsafe { SetWindowLongPtrW(h, GWL_STYLE, new_style as isize) };
+        }
+        if class_name.eq_ignore_ascii_case("Edit") {
+            let style = unsafe { GetWindowLongPtrW(h, GWL_STYLE) } as u32;
+            // Single-line inputs commit on Enter and drop focus, mirroring
+            // iced text_input's on_submit + unfocus flow. Multiline editors
+            // (the online prompt) keep Enter for newlines.
+            if style & ES_MULTILINE as u32 == 0 {
+                unsafe { SetWindowSubclass(h, Some(single_line_edit_subclass), EDIT_SUBCLASS_ID, 0); }
+            }
         }
         if is_field_frame_id(c.id) {
             let mut rc: RECT = unsafe { std::mem::zeroed() };
@@ -778,6 +790,27 @@ fn create_controls(
 
 fn control_id(controls: &[Control], id: u16) -> HWND {
     controls.iter().find(|c| c.id == id).map(|c| c.hwnd.0).unwrap_or(ptr::null_mut())
+}
+
+const EDIT_SUBCLASS_ID: usize = 1;
+
+/// Subclass for single-line EDIT children. iced's text_input unfocuses on
+/// Enter/submit (and on clicks outside its bounds); native EDIT keeps focus on
+/// Enter and beeps, so clear focus back to the settings window instead. Handle
+/// WM_CHAR rather than WM_KEYDOWN so an active IME composition can consume the
+/// Enter key to commit text before the edit loses focus.
+unsafe extern "system" fn single_line_edit_subclass(
+    hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM,
+    _id: usize, _data: usize,
+) -> LRESULT {
+    unsafe {
+        if msg == WM_CHAR && wparam as u32 == 0x0D {
+            let parent = GetParent(hwnd);
+            if !parent.is_null() { SetFocus(parent); }
+            return 0;
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
 }
 
 fn anki_font_index(key: &str) -> usize {
@@ -940,6 +973,19 @@ fn switch_page(hwnd: HWND, index: u8) {
         3 => { refresh_online_list(hwnd); load_online_fields(hwnd); }
         _ => {}
     }
+}
+
+/// `warm_up_renderer` (keep the renderer resident) and the idle timeout are
+/// mutually exclusive in the UI: enabling the former disables the timeout
+/// input and its stored value is preserved for when it is re-enabled.
+fn sync_renderer_controls(hwnd: HWND) {
+    let warm_up = checked(hwnd, ID_WARMUP);
+    let idle = control_hwnd(hwnd, ID_IDLE);
+    if !idle.is_null() {
+        unsafe { EnableWindow(idle, if warm_up { 0 } else { 1 }); }
+        unsafe { InvalidateRect(idle, ptr::null(), 0); }
+    }
+    unsafe { InvalidateRect(hwnd, ptr::null(), 0); }
 }
 
 /// Engine-specific fields are shown only for the selected engine, matching
@@ -2492,8 +2538,13 @@ unsafe fn paint_shell(hwnd: HWND) {
             let fill = p.input_bg;
             let border = if disabled { p.card_border } else if focused_edit == Some(id) { p.primary } else { p.input_border };
             let pad = s(1).max(1);
-            gdi_round_rect(mem, rc.left - pad, rc.top - pad, rc.right + pad, rc.bottom + pad,
-                s(5) + pad, Some(fill), Some((s(1), border)));
+            let outer = RECT {
+                left: rc.left - pad,
+                top: rc.top - pad,
+                right: rc.right + pad,
+                bottom: rc.bottom + pad,
+            };
+            ui::draw_field_frame(mem, outer, s(5) + pad, fill, border, pad);
         }
         // Subtle divider between sidebar and content.
         let div = CreateSolidBrush(p.divider);
@@ -2626,6 +2677,10 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRES
                 0
             }
             WM_LBUTTONDOWN => {
+                // Clicking blank content (or a static label / non-edit child,
+                // handled below via WM_PARENTNOTIFY) drops edit focus, matching
+                // iced text_input's unfocus-on-click-outside behavior.
+                SetFocus(hwnd);
                 let x = crate::loword_lparam(lparam) as i32;
                 let y = crate::hiword_lparam(lparam) as i32;
                 if x < s(SIDEBAR_W) && y >= s(NAV_TOP) {
@@ -2635,6 +2690,22 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRES
                         switch_page(hwnd, i as u8);
                         return 0;
                     }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_PARENTNOTIFY => {
+                if (wparam & 0xFFFF) as u32 == WM_LBUTTONDOWN {
+                    let mut pt: POINT = std::mem::zeroed();
+                    GetCursorPos(&mut pt);
+                    let under = WindowFromPoint(pt);
+                    let mut is_edit = false;
+                    if !under.is_null() && IsChild(hwnd, under) != 0 {
+                        let mut buf = [0u16; 16];
+                        let n = GetClassNameW(under, buf.as_mut_ptr(), buf.len() as i32);
+                        is_edit = n > 0 && String::from_utf16_lossy(&buf[..n as usize])
+                            .eq_ignore_ascii_case("Edit");
+                    }
+                    if !is_edit { SetFocus(hwnd); }
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
@@ -2654,6 +2725,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRES
                         let cur = SendMessageW(h, BM_GETCHECK, 0, 0) as usize == BST_CHECKED;
                         SendMessageW(h, BM_SETCHECK, if cur { 0 } else { BST_CHECKED }, 0);
                         InvalidateRect(h, ptr::null(), 0);
+                        if id == ID_WARMUP { sync_renderer_controls(hwnd); }
                     }
                 }
                 if !UPDATING.load(Ordering::Relaxed) {
