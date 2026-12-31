@@ -688,6 +688,76 @@ unsafe extern "system" fn picker_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, l
 }
 
 // ---------------------------------------------------------------------------
+// Shared modal dialog chrome
+//
+// Every modal dialog in the settings shell goes through these helpers so the
+// window class, frame style and owner enable/disable lifecycle stay in one
+// place. Keep this identical to the verified Sudachi/OCR dialogs: no
+// CS_DROPSHADOW (it paints two hard offset shadow lines), captioned
+// WS_OVERLAPPED window, and WM_ERASEBKGND consumed by the custom paint.
+// ---------------------------------------------------------------------------
+
+unsafe fn register_modal_class(
+    instance: HINSTANCE, class_name: &str, proc: WNDPROC,
+    flag: &std::sync::atomic::AtomicBool,
+) {
+    if flag.load(std::sync::atomic::Ordering::Acquire) { return; }
+    let class = wide(class_name);
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: 0,
+        lpfnWndProc: proc,
+        cbClsExtra: 0, cbWndExtra: 0, hInstance: instance,
+        hIcon: crate::icon::app_icon(),
+        hCursor: unsafe { LoadCursorW(ptr::null_mut(), IDC_ARROW) },
+        hbrBackground: ptr::null_mut(),
+        lpszMenuName: ptr::null(),
+        lpszClassName: class.as_ptr(),
+        hIconSm: crate::icon::app_icon(),
+    };
+    unsafe { RegisterClassExW(&wc) };
+    flag.store(true, std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) unsafe fn create_modal_window(
+    owner: HWND, class_name: &str, title: &str, w: i32, h: i32,
+) -> HWND {
+    unsafe {
+        let instance = GetModuleHandleW(ptr::null());
+        let class = wide(class_name);
+        let title = wide(title);
+        let hwnd = CreateWindowExW(
+            WS_EX_DLGMODALFRAME, class.as_ptr(), title.as_ptr(),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+            CW_USEDEFAULT, CW_USEDEFAULT, w, h,
+            owner, ptr::null_mut(), instance, ptr::null(),
+        );
+        if !hwnd.is_null() && !owner.is_null() { center_dialog(owner, hwnd); }
+        hwnd
+    }
+}
+
+pub(crate) unsafe fn show_modal_window(owner: HWND, hwnd: HWND, focus: HWND) {
+    unsafe {
+        if !owner.is_null() { EnableWindow(owner, 0); }
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        SetFocus(if focus.is_null() { hwnd } else { focus });
+    }
+}
+
+pub(crate) unsafe fn close_modal_window(owner: HWND, hwnd: HWND) {
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        DestroyWindow(hwnd);
+        if !owner.is_null() {
+            EnableWindow(owner, 1);
+            SetForegroundWindow(owner);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Themed modal message / confirm dialog
 // ---------------------------------------------------------------------------
 
@@ -708,22 +778,7 @@ struct DialogState {
 static DIALOG_REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 unsafe fn register_dialog_class(instance: HINSTANCE) {
-    if DIALOG_REGISTERED.load(std::sync::atomic::Ordering::Acquire) { return; }
-    let class = wide(DIALOG_CLASS);
-    let wc = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        style: CS_DROPSHADOW,
-        lpfnWndProc: Some(dialog_wndproc),
-        cbClsExtra: 0, cbWndExtra: 0, hInstance: instance,
-        hIcon: crate::icon::app_icon(),
-        hCursor: unsafe { LoadCursorW(ptr::null_mut(), IDC_ARROW) },
-        hbrBackground: ptr::null_mut(),
-        lpszMenuName: ptr::null(),
-        lpszClassName: class.as_ptr(),
-        hIconSm: crate::icon::app_icon(),
-    };
-    unsafe { RegisterClassExW(&wc) };
-    DIALOG_REGISTERED.store(true, std::sync::atomic::Ordering::Release);
+    unsafe { register_modal_class(instance, DIALOG_CLASS, Some(dialog_wndproc), &DIALOG_REGISTERED) };
 }
 
 fn dialog_state(hwnd: HWND) -> *mut DialogState {
@@ -787,38 +842,14 @@ pub fn message_dialog(owner: HWND, title: &str, message: &str, dark: bool, confi
         title: title.to_string(), message: message.to_string(), dark, confirm, font,
         hover: None, pressed: None, done: false, result: false,
     };
-    let class = wide(DIALOG_CLASS);
-    let title_w = wide(title);
-    let hwnd = unsafe {
-        CreateWindowExW(
-            WS_EX_DLGMODALFRAME,
-            class.as_ptr(), title_w.as_ptr(),
-            WS_POPUP | WS_CAPTION | WS_SYSMENU,
-            CW_USEDEFAULT, CW_USEDEFAULT, w, h,
-            owner, ptr::null_mut(), instance, ptr::null(),
-        )
-    };
+    let hwnd = unsafe { create_modal_window(owner, DIALOG_CLASS, title, w, h) };
     if hwnd.is_null() {
         unsafe { DeleteObject(font as HGDIOBJ) };
         return false;
     }
-    // Center on the owner.
     unsafe {
-        let mut or: RECT = std::mem::zeroed();
-        let mut wr: RECT = std::mem::zeroed();
-        GetWindowRect(hwnd, &mut wr);
-        if !owner.is_null() && GetWindowRect(owner, &mut or) != 0 {
-            let ww = wr.right - wr.left;
-            let wh = wr.bottom - wr.top;
-            let x = or.left + (or.right - or.left - ww) / 2;
-            let y = or.top + (or.bottom - or.top - wh) / 2;
-            SetWindowPos(hwnd, ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
-        }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut state as *mut _ as isize);
-        if !owner.is_null() { EnableWindow(owner, 0); }
-        ShowWindow(hwnd, SW_SHOW);
-        SetForegroundWindow(hwnd);
-        SetFocus(hwnd);
+        show_modal_window(owner, hwnd, ptr::null_mut());
     }
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     loop {
@@ -831,12 +862,7 @@ pub fn message_dialog(owner: HWND, title: &str, message: &str, dark: bool, confi
         if state.done { break; }
     }
     unsafe {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        DestroyWindow(hwnd);
-        if !owner.is_null() {
-            EnableWindow(owner, 1);
-            SetForegroundWindow(owner);
-        }
+        close_modal_window(owner, hwnd);
         DeleteObject(font as HGDIOBJ);
     }
     state.result
@@ -845,6 +871,7 @@ pub fn message_dialog(owner: HWND, title: &str, message: &str, dark: bool, confi
 unsafe extern "system" fn dialog_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            WM_ERASEBKGND => 1,
             WM_PAINT => {
                 let p = dialog_state(hwnd);
                 if p.is_null() { return DefWindowProcW(hwnd, msg, wparam, lparam); }
@@ -1024,41 +1051,11 @@ fn dialog_sc(dpi: u32) -> impl Fn(i32) -> i32 {
 }
 
 unsafe fn register_list_dialog_class(instance: HINSTANCE) {
-    if LIST_DIALOG_REGISTERED.load(std::sync::atomic::Ordering::Acquire) { return; }
-    let class = wide(LIST_DIALOG_CLASS);
-    let wc = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        style: CS_DROPSHADOW,
-        lpfnWndProc: Some(list_dialog_wndproc),
-        cbClsExtra: 0, cbWndExtra: 0, hInstance: instance,
-        hIcon: crate::icon::app_icon(),
-        hCursor: unsafe { LoadCursorW(ptr::null_mut(), IDC_ARROW) },
-        hbrBackground: ptr::null_mut(),
-        lpszMenuName: ptr::null(),
-        lpszClassName: class.as_ptr(),
-        hIconSm: crate::icon::app_icon(),
-    };
-    unsafe { RegisterClassExW(&wc) };
-    LIST_DIALOG_REGISTERED.store(true, std::sync::atomic::Ordering::Release);
+    unsafe { register_modal_class(instance, LIST_DIALOG_CLASS, Some(list_dialog_wndproc), &LIST_DIALOG_REGISTERED) };
 }
 
 unsafe fn register_form_dialog_class(instance: HINSTANCE) {
-    if FORM_DIALOG_REGISTERED.load(std::sync::atomic::Ordering::Acquire) { return; }
-    let class = wide(FORM_DIALOG_CLASS);
-    let wc = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        style: CS_DROPSHADOW,
-        lpfnWndProc: Some(form_dialog_wndproc),
-        cbClsExtra: 0, cbWndExtra: 0, hInstance: instance,
-        hIcon: crate::icon::app_icon(),
-        hCursor: unsafe { LoadCursorW(ptr::null_mut(), IDC_ARROW) },
-        hbrBackground: ptr::null_mut(),
-        lpszMenuName: ptr::null(),
-        lpszClassName: class.as_ptr(),
-        hIconSm: crate::icon::app_icon(),
-    };
-    unsafe { RegisterClassExW(&wc) };
-    FORM_DIALOG_REGISTERED.store(true, std::sync::atomic::Ordering::Release);
+    unsafe { register_modal_class(instance, FORM_DIALOG_CLASS, Some(form_dialog_wndproc), &FORM_DIALOG_REGISTERED) };
 }
 
 unsafe fn fit_dialog_client(hwnd: HWND, want_cw: i32, want_ch: i32) {
@@ -1073,7 +1070,7 @@ unsafe fn fit_dialog_client(hwnd: HWND, want_cw: i32, want_ch: i32) {
     }
 }
 
-unsafe fn center_dialog(owner: HWND, hwnd: HWND) {
+pub(crate) unsafe fn center_dialog(owner: HWND, hwnd: HWND) {
     unsafe {
         let mut or: RECT = std::mem::zeroed();
         let mut wr: RECT = std::mem::zeroed();
@@ -1142,20 +1139,13 @@ pub fn list_dialog(
         let dpi = if owner.is_null() { 96 } else { crate::dpi::for_window(owner) };
         let sc = dialog_sc(dpi);
         let font = create_font(sc(13), FW_NORMAL as i32);
-        let class = wide(LIST_DIALOG_CLASS);
-        let title_w = wide(title);
-        let hwnd = CreateWindowExW(
-            WS_EX_DLGMODALFRAME,
-            class.as_ptr(), title_w.as_ptr(),
-            WS_POPUP | WS_CAPTION | WS_SYSMENU,
-            0, 0, sc(460), sc(380),
-            owner, ptr::null_mut(), instance, ptr::null(),
-        );
+        let hwnd = create_modal_window(owner, LIST_DIALOG_CLASS, title, sc(460), sc(380));
         if hwnd.is_null() {
             DeleteObject(font as HGDIOBJ);
             return None;
         }
         fit_dialog_client(hwnd, sc(460), sc(340));
+        center_dialog(owner, hwnd);
         let mut rc: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut rc);
         let list_rc = RECT {
@@ -1201,11 +1191,7 @@ pub fn list_dialog(
         });
         let raw = &mut *state as *mut ListDialogState;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
-        center_dialog(owner, hwnd);
-        if !owner.is_null() { EnableWindow(owner, 0); }
-        ShowWindow(hwnd, SW_SHOW);
-        SetForegroundWindow(hwnd);
-        SetFocus(list);
+        show_modal_window(owner, hwnd, list);
         let mut msg: MSG = std::mem::zeroed();
         loop {
             let ret = GetMessageW(&mut msg, ptr::null_mut(), 0, 0);
@@ -1214,12 +1200,7 @@ pub fn list_dialog(
             DispatchMessageW(&msg);
             if state.done { break; }
         }
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        DestroyWindow(hwnd);
-        if !owner.is_null() {
-            EnableWindow(owner, 1);
-            SetForegroundWindow(owner);
-        }
+        close_modal_window(owner, hwnd);
         DeleteObject(state.font as HGDIOBJ);
         DeleteObject(state.input_brush as HGDIOBJ);
         state.result
@@ -1252,6 +1233,7 @@ unsafe extern "system" fn list_dialog_subclass(
 unsafe extern "system" fn list_dialog_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            WM_ERASEBKGND => 1,
             WM_NCDESTROY => {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1501,15 +1483,7 @@ pub fn form_dialog(
         let sc = dialog_sc(dpi);
         let font = create_font(sc(13), FW_NORMAL as i32);
         let label_font = create_font(sc(12), FW_NORMAL as i32);
-        let class = wide(FORM_DIALOG_CLASS);
-        let title_w = wide(title);
-        let hwnd = CreateWindowExW(
-            WS_EX_DLGMODALFRAME,
-            class.as_ptr(), title_w.as_ptr(),
-            WS_POPUP | WS_CAPTION | WS_SYSMENU,
-            0, 0, sc(460), sc(300),
-            owner, ptr::null_mut(), instance, ptr::null(),
-        );
+        let hwnd = create_modal_window(owner, FORM_DIALOG_CLASS, title, sc(460), sc(300));
         if hwnd.is_null() {
             DeleteObject(font as HGDIOBJ);
             DeleteObject(label_font as HGDIOBJ);
@@ -1525,6 +1499,7 @@ pub fn form_dialog(
         let fields_bottom = top + n * (label_h + label_gap + field_h) + (n - 1).max(0) * field_gap;
         let want_h = fields_bottom + sc(16) + sc(32) + sc(20);
         fit_dialog_client(hwnd, want_w, want_h);
+        center_dialog(owner, hwnd);
         let mut cr: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut cr);
         let w = cr.right;
@@ -1576,15 +1551,10 @@ pub fn form_dialog(
         }
         let state_ptr = &mut *state as *mut FormDialogState;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
-        center_dialog(owner, hwnd);
-        if !owner.is_null() { EnableWindow(owner, 0); }
-        ShowWindow(hwnd, SW_SHOW);
-        SetForegroundWindow(hwnd);
-        if let Some(first) = state.edges.first() {
-            SetFocus(*first);
-            SendMessageW(*first, EM_SETSEL, 0, -1);
-        } else {
-            SetFocus(hwnd);
+        let focus = state.edges.first().copied().unwrap_or(ptr::null_mut());
+        show_modal_window(owner, hwnd, focus);
+        if !focus.is_null() {
+            SendMessageW(focus, EM_SETSEL, 0, -1);
         }
         let mut msg: MSG = std::mem::zeroed();
         loop {
@@ -1594,12 +1564,7 @@ pub fn form_dialog(
             DispatchMessageW(&msg);
             if state.done { break; }
         }
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        DestroyWindow(hwnd);
-        if !owner.is_null() {
-            EnableWindow(owner, 1);
-            SetForegroundWindow(owner);
-        }
+        close_modal_window(owner, hwnd);
         DeleteObject(state.font as HGDIOBJ);
         DeleteObject(state.label_font as HGDIOBJ);
         DeleteObject(state.input_brush as HGDIOBJ);
@@ -1661,6 +1626,7 @@ unsafe extern "system" fn form_edit_subclass(
 unsafe extern "system" fn form_dialog_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            WM_ERASEBKGND => 1,
             WM_NCDESTROY => {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 DefWindowProcW(hwnd, msg, wparam, lparam)

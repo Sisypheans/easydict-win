@@ -14,7 +14,7 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::i18n::strings;
@@ -555,21 +555,6 @@ fn register_class(instance: HINSTANCE) -> Result<()> {
     Ok(())
 }
 
-fn center(parent: HWND, hwnd: HWND) {
-    let mut rect: RECT = unsafe { std::mem::zeroed() };
-    if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 { return; }
-    let width = rect.right - rect.left;
-    let height = rect.bottom - rect.top;
-    let (x, y) = if !parent.is_null() && unsafe { GetWindowRect(parent, &mut rect) } != 0 {
-        (rect.left + (rect.right - rect.left - width) / 2, rect.top + (rect.bottom - rect.top - height) / 2)
-    } else {
-        let w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-        let h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-        ((w - width) / 2, (h - height) / 2)
-    };
-    unsafe { SetWindowPos(hwnd, ptr::null_mut(), x.max(0), y.max(0), 0, 0, SWP_NOSIZE | SWP_NOZORDER) };
-}
-
 /// Show the modal Sudachi dictionary manager. Returns after the window closes.
 pub fn show_japanese_settings(
     parent: HWND,
@@ -579,18 +564,10 @@ pub fn show_japanese_settings(
     let dpi = crate::dpi::for_window(parent);
     let instance = unsafe { GetModuleHandleW(ptr::null()) };
     register_class(instance)?;
-    let title = wide(strings().japanese_settings);
-    let class = wide(CLASS);
     let hwnd = unsafe {
-        CreateWindowExW(
-            WS_EX_DLGMODALFRAME, class.as_ptr(), title.as_ptr(),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-            CW_USEDEFAULT, CW_USEDEFAULT, sc(680, dpi), sc(650, dpi),
-            parent, ptr::null_mut(), instance, ptr::null(),
-        )
+        ui::create_modal_window(parent, CLASS, strings().japanese_settings, sc(680, dpi), sc(650, dpi))
     };
     if hwnd.is_null() { return Err(crate::Error::Win32("CreateWindowExW(japanese) failed")); }
-    center(parent, hwnd);
     let dark = crate::settings_dark();
     let font = ui::create_font(sc(13, dpi), FW_NORMAL as i32);
     let title_font = ui::create_font(sc(20, dpi), FW_SEMIBOLD as i32);
@@ -606,11 +583,8 @@ pub fn show_japanese_settings(
     let raw = Box::into_raw(state);
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
-        EnableWindow(parent, 0);
         SetTimer(hwnd, 1, 100, None);
-        ShowWindow(hwnd, SW_SHOW);
-        SetForegroundWindow(hwnd);
-        SetFocus(hwnd);
+        ui::show_modal_window(parent, hwnd, hwnd);
     }
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     loop {
@@ -624,10 +598,7 @@ pub fn show_japanese_settings(
     }
     unsafe {
         KillTimer(hwnd, 1);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        DestroyWindow(hwnd);
-        EnableWindow(parent, 1);
-        SetForegroundWindow(parent);
+        ui::close_modal_window(parent, hwnd);
         drop(Box::from_raw(raw));
     }
     Ok(())
