@@ -17,7 +17,12 @@ use std::ptr;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP};
+use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, EM_SETSEL, MEASUREITEMSTRUCT, ODS_SELECTED, WM_MOUSELEAVE};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetFocus, GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_DOWN, VK_ESCAPE, VK_RETURN, VK_TAB, VK_UP,
+};
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::i18n::strings;
@@ -943,4 +948,886 @@ unsafe extern "system" fn dialog_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, l
 
 pub fn point_in(rc: RECT, x: i32, y: i32) -> bool {
     x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
+}
+
+// ---------------------------------------------------------------------------
+// Themed modal choice / form dialogs
+//
+// Secondary settings live behind these modal surfaces instead of being spread
+// across the page. Both follow the same state -> view -> message pattern as
+// the main settings shell and use the shared iced-style palette and widgets.
+// ---------------------------------------------------------------------------
+
+const WM_DIALOG_CONFIRM: u32 = 0x8000 + 17;
+const DLG_ID_LIST: u16 = 100;
+const DLG_LB_ADDSTRING: u32 = 0x0180;
+const DLG_LB_RESETCONTENT: u32 = 0x0184;
+const DLG_LB_SETCURSEL: u32 = 0x0186;
+const DLG_LB_GETCURSEL: u32 = 0x0188;
+const DLG_LB_GETITEMRECT: u32 = 0x0198;
+const DLG_LBN_SELCHANGE: usize = 1;
+const DLG_LBN_DBLCLK: usize = 2;
+
+#[derive(Debug, Clone)]
+pub enum FormDialogResult {
+    Cancel,
+    Confirm(Vec<String>),
+    Danger,
+}
+
+struct ListDialogState {
+    dark: bool,
+    items: Vec<String>,
+    font: HFONT,
+    input_brush: HBRUSH,
+    confirm_label: String,
+    cancel_label: String,
+    list: HWND,
+    hover: Option<u8>,
+    pressed: Option<u8>,
+    done: bool,
+    result: Option<usize>,
+}
+
+struct FormField {
+    label: String,
+    edit: HWND,
+    frame: RECT,
+}
+
+struct FormDialogState {
+    dark: bool,
+    dpi: u32,
+    font: HFONT,
+    label_font: HFONT,
+    input_brush: HBRUSH,
+    fields: Vec<FormField>,
+    edges: Vec<HWND>,
+    action_label: Option<String>,
+    action: Option<Box<dyn FnMut(&[String])>>,
+    danger_label: Option<String>,
+    confirm_label: String,
+    cancel_label: String,
+    hover: Option<u8>,
+    pressed: Option<u8>,
+    done: bool,
+    result: FormDialogResult,
+}
+
+static LIST_DIALOG_REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FORM_DIALOG_REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const LIST_DIALOG_CLASS: &str = "EasyDictWinListDialog";
+const FORM_DIALOG_CLASS: &str = "EasyDictWinFormDialog";
+
+fn dialog_sc(dpi: u32) -> impl Fn(i32) -> i32 {
+    move |v| crate::dpi::scale_size((v, 0), dpi).0
+}
+
+unsafe fn register_list_dialog_class(instance: HINSTANCE) {
+    if LIST_DIALOG_REGISTERED.load(std::sync::atomic::Ordering::Acquire) { return; }
+    let class = wide(LIST_DIALOG_CLASS);
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: CS_DROPSHADOW,
+        lpfnWndProc: Some(list_dialog_wndproc),
+        cbClsExtra: 0, cbWndExtra: 0, hInstance: instance,
+        hIcon: crate::icon::app_icon(),
+        hCursor: unsafe { LoadCursorW(ptr::null_mut(), IDC_ARROW) },
+        hbrBackground: ptr::null_mut(),
+        lpszMenuName: ptr::null(),
+        lpszClassName: class.as_ptr(),
+        hIconSm: crate::icon::app_icon(),
+    };
+    unsafe { RegisterClassExW(&wc) };
+    LIST_DIALOG_REGISTERED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+unsafe fn register_form_dialog_class(instance: HINSTANCE) {
+    if FORM_DIALOG_REGISTERED.load(std::sync::atomic::Ordering::Acquire) { return; }
+    let class = wide(FORM_DIALOG_CLASS);
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: CS_DROPSHADOW,
+        lpfnWndProc: Some(form_dialog_wndproc),
+        cbClsExtra: 0, cbWndExtra: 0, hInstance: instance,
+        hIcon: crate::icon::app_icon(),
+        hCursor: unsafe { LoadCursorW(ptr::null_mut(), IDC_ARROW) },
+        hbrBackground: ptr::null_mut(),
+        lpszMenuName: ptr::null(),
+        lpszClassName: class.as_ptr(),
+        hIconSm: crate::icon::app_icon(),
+    };
+    unsafe { RegisterClassExW(&wc) };
+    FORM_DIALOG_REGISTERED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+unsafe fn fit_dialog_client(hwnd: HWND, want_cw: i32, want_ch: i32) {
+    unsafe {
+        let mut cr: RECT = std::mem::zeroed();
+        let mut wr: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut cr);
+        GetWindowRect(hwnd, &mut wr);
+        let ow = (wr.right - wr.left) + (want_cw - cr.right);
+        let oh = (wr.bottom - wr.top) + (want_ch - cr.bottom);
+        SetWindowPos(hwnd, ptr::null_mut(), 0, 0, ow.max(1), oh.max(1), SWP_NOMOVE | SWP_NOZORDER);
+    }
+}
+
+unsafe fn center_dialog(owner: HWND, hwnd: HWND) {
+    unsafe {
+        let mut or: RECT = std::mem::zeroed();
+        let mut wr: RECT = std::mem::zeroed();
+        GetWindowRect(hwnd, &mut wr);
+        let ww = wr.right - wr.left;
+        let wh = wr.bottom - wr.top;
+        let (x, y) = if !owner.is_null() && GetWindowRect(owner, &mut or) != 0 {
+            (or.left + (or.right - or.left - ww) / 2, or.top + (or.bottom - or.top - wh) / 2)
+        } else { (0, 0) };
+        SetWindowPos(hwnd, ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    }
+}
+
+fn dialog_buttons_right(w: i32, h: i32, sc: &impl Fn(i32) -> i32,
+                        cancel_label: &str, confirm_label: &str) -> Vec<(u8, RECT, String, ButtonKind)> {
+    let bw = sc(88);
+    let bh = sc(32);
+    let gap = sc(8);
+    let right = w - sc(24);
+    let bottom = h - sc(20);
+    vec![
+        (1, RECT { left: right - bw * 2 - gap, top: bottom - bh, right: right - bw - gap, bottom },
+         cancel_label.to_string(), ButtonKind::Secondary),
+        (2, RECT { left: right - bw, top: bottom - bh, right, bottom },
+         confirm_label.to_string(), ButtonKind::Primary),
+    ]
+}
+
+fn list_dialog_buttons(w: i32, h: i32, dpi: u32, st: &ListDialogState) -> Vec<(u8, RECT, String, ButtonKind)> {
+    let sc = dialog_sc(dpi);
+    dialog_buttons_right(w, h, &sc, &st.cancel_label, &st.confirm_label)
+}
+
+fn list_dialog_hit(st: &ListDialogState, w: i32, h: i32, x: i32, y: i32) -> Option<u8> {
+    let dpi = crate::dpi::for_window(unsafe { GetParent(st.list) });
+    let dpi = if dpi == 0 { 96 } else { dpi };
+    for (id, rc, _, _) in list_dialog_buttons(w, h, dpi, st) {
+        if point_in(rc, x, y) { return Some(id); }
+    }
+    None
+}
+
+fn list_dialog_confirm(hwnd: HWND, st: &mut ListDialogState) {
+    let sel = unsafe { SendMessageW(st.list, DLG_LB_GETCURSEL, 0, 0) };
+    let sel = if sel < 0 { 0 } else { sel as usize };
+    st.result = st.items.get(sel).map(|_| sel);
+    st.done = true;
+    unsafe { PostMessageW(hwnd, WM_NULL, 0, 0) };
+}
+
+fn list_dialog_cancel(hwnd: HWND, st: &mut ListDialogState) {
+    st.result = None;
+    st.done = true;
+    unsafe { PostMessageW(hwnd, WM_NULL, 0, 0) };
+}
+
+/// Modal single-choice list dialog, matching Android's AlertDialog single
+/// choice items and iced's pick_list selected row style.
+pub fn list_dialog(
+    owner: HWND, dark: bool, title: &str, items: &[String], selected: usize, confirm_label: &str,
+) -> Option<usize> {
+    if items.is_empty() { return None; }
+    unsafe {
+        let instance = GetModuleHandleW(ptr::null());
+        register_list_dialog_class(instance);
+        let dpi = if owner.is_null() { 96 } else { crate::dpi::for_window(owner) };
+        let sc = dialog_sc(dpi);
+        let font = create_font(sc(13), FW_NORMAL as i32);
+        let class = wide(LIST_DIALOG_CLASS);
+        let title_w = wide(title);
+        let hwnd = CreateWindowExW(
+            WS_EX_DLGMODALFRAME,
+            class.as_ptr(), title_w.as_ptr(),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            0, 0, sc(460), sc(380),
+            owner, ptr::null_mut(), instance, ptr::null(),
+        );
+        if hwnd.is_null() {
+            DeleteObject(font as HGDIOBJ);
+            return None;
+        }
+        fit_dialog_client(hwnd, sc(460), sc(340));
+        let mut rc: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut rc);
+        let list_rc = RECT {
+            left: sc(20), top: sc(16), right: rc.right - sc(20), bottom: rc.bottom - sc(76),
+        };
+        let list_class = wide("LISTBOX");
+        let style = WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP
+            | LBS_NOTIFY as u32 | LBS_HASSTRINGS as u32
+            | LBS_OWNERDRAWFIXED as u32 | LBS_NOINTEGRALHEIGHT as u32;
+        let list = CreateWindowExW(
+            0, list_class.as_ptr(), ptr::null(),
+            style,
+            list_rc.left, list_rc.top, list_rc.right - list_rc.left, list_rc.bottom - list_rc.top,
+            hwnd, DLG_ID_LIST as isize as HMENU, instance, ptr::null(),
+        );
+        if list.is_null() {
+            DestroyWindow(hwnd);
+            DeleteObject(font as HGDIOBJ);
+            return None;
+        }
+        SendMessageW(list, WM_SETFONT, font as usize, 1);
+        SendMessageW(list, DLG_LB_RESETCONTENT, 0, 0);
+        for item in items {
+            let text = wide(item);
+            SendMessageW(list, DLG_LB_ADDSTRING, 0, text.as_ptr() as isize);
+        }
+        let sel = selected.min(items.len() - 1);
+        SendMessageW(list, DLG_LB_SETCURSEL, sel, 0);
+        SetWindowSubclass(list, Some(list_dialog_subclass), 1, 0);
+        let t = strings();
+        let mut state = Box::new(ListDialogState {
+            dark,
+            items: items.to_vec(),
+            font,
+            input_brush: CreateSolidBrush(Palette::new(dark).input_bg),
+            confirm_label: confirm_label.to_string(),
+            cancel_label: t.btn_cancel.to_string(),
+            list,
+            hover: None,
+            pressed: None,
+            done: false,
+            result: None,
+        });
+        let raw = &mut *state as *mut ListDialogState;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+        center_dialog(owner, hwnd);
+        if !owner.is_null() { EnableWindow(owner, 0); }
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        SetFocus(list);
+        let mut msg: MSG = std::mem::zeroed();
+        loop {
+            let ret = GetMessageW(&mut msg, ptr::null_mut(), 0, 0);
+            if ret <= 0 { break; }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            if state.done { break; }
+        }
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        DestroyWindow(hwnd);
+        if !owner.is_null() {
+            EnableWindow(owner, 1);
+            SetForegroundWindow(owner);
+        }
+        DeleteObject(state.font as HGDIOBJ);
+        DeleteObject(state.input_brush as HGDIOBJ);
+        state.result
+    }
+}
+
+unsafe extern "system" fn list_dialog_subclass(
+    hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id: usize, _data: usize,
+) -> LRESULT {
+    unsafe {
+        if msg == WM_KEYDOWN {
+            match wparam as u16 {
+                VK_RETURN => {
+                    let parent = GetParent(hwnd);
+                    PostMessageW(parent, WM_DIALOG_CONFIRM, 0, 0);
+                    return 0;
+                }
+                VK_ESCAPE => {
+                    let parent = GetParent(hwnd);
+                    PostMessageW(parent, WM_CLOSE, 0, 0);
+                    return 0;
+                }
+                _ => {}
+            }
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+}
+
+unsafe extern "system" fn list_dialog_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_NCDESTROY => {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_PAINT => {
+                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ListDialogState;
+                if p.is_null() { return DefWindowProcW(hwnd, msg, wparam, lparam); }
+                let st = &*p;
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let w = rc.right;
+                let h = rc.bottom;
+                let pal = Palette::new(st.dark);
+                let mem = CreateCompatibleDC(hdc);
+                let bmp = CreateCompatibleBitmap(hdc, w, h);
+                let old_bmp = SelectObject(mem, bmp);
+                let bg = CreateSolidBrush(pal.window_bg);
+                FillRect(mem, &rc, bg);
+                DeleteObject(bg);
+                let dpi = crate::dpi::for_window(hwnd);
+                let sc = dialog_sc(dpi);
+                let list_rc = RECT {
+                    left: sc(20), top: sc(16), right: w - sc(20), bottom: h - sc(76),
+                };
+                let pad = sc(1).max(1);
+                let outer = RECT {
+                    left: list_rc.left - pad, top: list_rc.top - pad,
+                    right: list_rc.right + pad, bottom: list_rc.bottom + pad,
+                };
+                let focus = GetFocus();
+                let border = if focus == st.list { pal.primary } else { pal.input_border };
+                draw_field_frame(mem, outer, sc(5) + pad, pal.input_bg, border, pad);
+                for (id, r, label, kind) in list_dialog_buttons(w, h, dpi, st) {
+                    draw_button(mem, r, &label, &pal, st.font,
+                        st.hover == Some(id), st.pressed == Some(id), false, false, kind);
+                }
+                BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+                SelectObject(mem, old_bmp);
+                DeleteObject(bmp);
+                DeleteDC(mem);
+                EndPaint(hwnd, &ps);
+                0
+            }
+            WM_DRAWITEM => {
+                if lparam == 0 { return 0; }
+                let d = &*(lparam as *const DRAWITEMSTRUCT);
+                if d.CtlID as u16 != DLG_ID_LIST { return 0; }
+                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ListDialogState;
+                if p.is_null() || d.itemID == u32::MAX { return 0; }
+                let st = &*p;
+                let pal = Palette::new(st.dark);
+                let selected = d.itemState & ODS_SELECTED != 0;
+                let bg = if selected { pal.nav_selected } else { pal.input_bg };
+                let brush = CreateSolidBrush(bg);
+                FillRect(d.hDC, &d.rcItem, brush);
+                DeleteObject(brush);
+                if let Some(item) = st.items.get(d.itemID as usize) {
+                    let dpi = crate::dpi::for_window(hwnd);
+                    let sc = dialog_sc(dpi);
+                    let mut tr = d.rcItem;
+                    tr.left += sc(10);
+                    tr.right -= sc(10);
+                    let color = if selected { pal.primary } else { pal.text };
+                    draw_text(d.hDC, item, tr, color, st.font,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                }
+                0
+            }
+            WM_MEASUREITEM => {
+                if lparam == 0 { return 0; }
+                let m = &mut *(lparam as *mut MEASUREITEMSTRUCT);
+                if m.CtlID as u16 == DLG_ID_LIST {
+                    let dpi = crate::dpi::for_window(hwnd);
+                    let sc = dialog_sc(dpi);
+                    m.itemHeight = sc(32) as u32;
+                    return 1;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_CTLCOLORLISTBOX | WM_CTLCOLOREDIT => {
+                let hdc = wparam as HDC;
+                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ListDialogState;
+                if p.is_null() { return DefWindowProcW(hwnd, msg, wparam, lparam); }
+                let pal = Palette::new((*p).dark);
+                SetTextColor(hdc, pal.text);
+                SetBkColor(hdc, pal.input_bg);
+                (*p).input_brush as LRESULT
+            }
+            WM_MOUSEMOVE => {
+                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ListDialogState;
+                if p.is_null() { return 0; }
+                let st = &mut *p;
+                let x = crate::loword_lparam(lparam) as i16 as i32;
+                let y = crate::hiword_lparam(lparam) as i16 as i32;
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let hit = list_dialog_hit(st, rc.right, rc.bottom, x, y);
+                if st.hover != hit {
+                    st.hover = hit;
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+                let mut tme: TRACKMOUSEEVENT = std::mem::zeroed();
+                tme.cbSize = std::mem::size_of::<TRACKMOUSEEVENT>() as u32;
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = hwnd;
+                TrackMouseEvent(&mut tme);
+                0
+            }
+            WM_MOUSELEAVE => {
+                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ListDialogState;
+                if !p.is_null() && (*p).hover.take().is_some() {
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+                0
+            }
+            WM_LBUTTONDOWN => {
+                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ListDialogState;
+                if p.is_null() { return 0; }
+                let st = &mut *p;
+                let x = crate::loword_lparam(lparam) as i16 as i32;
+                let y = crate::hiword_lparam(lparam) as i16 as i32;
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                st.pressed = list_dialog_hit(st, rc.right, rc.bottom, x, y);
+                InvalidateRect(hwnd, ptr::null(), 0);
+                0
+            }
+            WM_LBUTTONUP => {
+                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ListDialogState;
+                if p.is_null() { return 0; }
+                let st = &mut *p;
+                let x = crate::loword_lparam(lparam) as i16 as i32;
+                let y = crate::hiword_lparam(lparam) as i16 as i32;
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let hit = list_dialog_hit(st, rc.right, rc.bottom, x, y);
+                let pressed = st.pressed.take();
+                if hit.is_some() && hit == pressed {
+                    match hit {
+                        Some(1) => list_dialog_cancel(hwnd, st),
+                        Some(2) => list_dialog_confirm(hwnd, st),
+                        _ => {}
+                    }
+                }
+                InvalidateRect(hwnd, ptr::null(), 0);
+                0
+            }
+            WM_DIALOG_CONFIRM => {
+                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ListDialogState;
+                if !p.is_null() { list_dialog_confirm(hwnd, &mut *p); }
+                0
+            }
+            WM_COMMAND => {
+                let code = ((wparam >> 16) & 0xFFFF) as usize;
+                let id = (wparam & 0xFFFF) as u16;
+                if id == DLG_ID_LIST && code == DLG_LBN_DBLCLK {
+                    let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ListDialogState;
+                    if !p.is_null() { list_dialog_confirm(hwnd, &mut *p); }
+                    return 0;
+                }
+                if id == DLG_ID_LIST && code == DLG_LBN_SELCHANGE {
+                    let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ListDialogState;
+                    if !p.is_null() { InvalidateRect((*p).list, ptr::null(), 0); }
+                    return 0;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_KEYDOWN => {
+                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ListDialogState;
+                if !p.is_null() {
+                    let st = &mut *p;
+                    match wparam as u16 {
+                        VK_ESCAPE => list_dialog_cancel(hwnd, st),
+                        VK_RETURN => list_dialog_confirm(hwnd, st),
+                        _ => {}
+                    }
+                }
+                0
+            }
+            WM_CLOSE => {
+                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ListDialogState;
+                if !p.is_null() { list_dialog_cancel(hwnd, &mut *p); }
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+fn form_buttons(st: &FormDialogState, w: i32, h: i32) -> Vec<(u8, RECT, String, ButtonKind)> {
+    let sc = dialog_sc(st.dpi);
+    let mut out = dialog_buttons_right(w, h, &sc, &st.cancel_label, &st.confirm_label);
+    let bw = sc(88);
+    let bh = sc(32);
+    let gap = sc(8);
+    let bottom = h - sc(20);
+    let mut left = sc(24);
+    if let Some(label) = &st.danger_label {
+        out.push((4, RECT { left, top: bottom - bh, right: left + bw, bottom }, label.clone(), ButtonKind::Danger));
+        left += bw + gap;
+    }
+    if let Some(label) = &st.action_label {
+        out.push((3, RECT { left, top: bottom - bh, right: left + bw, bottom }, label.clone(), ButtonKind::Secondary));
+    }
+    out
+}
+
+fn form_field_texts(st: &FormDialogState) -> Vec<String> {
+    st.fields.iter().map(|field| unsafe {
+        let len = GetWindowTextLengthW(field.edit).max(0) as usize;
+        let mut buf = vec![0u16; len + 2];
+        let n = GetWindowTextW(field.edit, buf.as_mut_ptr(), buf.len() as i32);
+        if n <= 0 { String::new() } else { String::from_utf16_lossy(&buf[..n as usize]) }
+    }).collect()
+}
+
+fn form_confirm(hwnd: HWND, st: &mut FormDialogState) {
+    st.result = FormDialogResult::Confirm(form_field_texts(st));
+    st.done = true;
+    unsafe { PostMessageW(hwnd, WM_NULL, 0, 0) };
+}
+
+fn form_cancel(hwnd: HWND, st: &mut FormDialogState) {
+    st.result = FormDialogResult::Cancel;
+    st.done = true;
+    unsafe { PostMessageW(hwnd, WM_NULL, 0, 0) };
+}
+
+/// Modal form dialog with a small number of single-line text fields and
+/// optional neutral/danger action buttons (for example Baidu key test or
+/// language preview). Enter confirms, Esc cancels and Tab cycles fields,
+/// matching iced text_input submit/unfocus semantics.
+pub fn form_dialog(
+    owner: HWND, dark: bool, title: &str,
+    fields: &[(String, String)],
+    action: Option<(String, Box<dyn FnMut(&[String])>)>,
+    danger: Option<String>,
+    confirm_label: &str,
+) -> FormDialogResult {
+    if fields.is_empty() { return FormDialogResult::Cancel; }
+    unsafe {
+        let instance = GetModuleHandleW(ptr::null());
+        register_form_dialog_class(instance);
+        let dpi = if owner.is_null() { 96 } else { crate::dpi::for_window(owner) };
+        let sc = dialog_sc(dpi);
+        let font = create_font(sc(13), FW_NORMAL as i32);
+        let label_font = create_font(sc(12), FW_NORMAL as i32);
+        let class = wide(FORM_DIALOG_CLASS);
+        let title_w = wide(title);
+        let hwnd = CreateWindowExW(
+            WS_EX_DLGMODALFRAME,
+            class.as_ptr(), title_w.as_ptr(),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            0, 0, sc(460), sc(300),
+            owner, ptr::null_mut(), instance, ptr::null(),
+        );
+        if hwnd.is_null() {
+            DeleteObject(font as HGDIOBJ);
+            DeleteObject(label_font as HGDIOBJ);
+            return FormDialogResult::Cancel;
+        }
+        let want_w = sc(460);
+        let label_h = sc(18);
+        let field_h = sc(34);
+        let label_gap = sc(4);
+        let field_gap = sc(16);
+        let top = sc(20);
+        let n = fields.len() as i32;
+        let fields_bottom = top + n * (label_h + label_gap + field_h) + (n - 1).max(0) * field_gap;
+        let want_h = fields_bottom + sc(16) + sc(32) + sc(20);
+        fit_dialog_client(hwnd, want_w, want_h);
+        let mut cr: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut cr);
+        let w = cr.right;
+        let mut state = Box::new(FormDialogState {
+            dark, dpi, font, label_font,
+            input_brush: CreateSolidBrush(Palette::new(dark).input_bg),
+            fields: Vec::new(),
+            edges: Vec::new(),
+            action_label: action.as_ref().map(|(label, _)| label.clone()),
+            action: action.map(|(_, callback)| callback),
+            danger_label: danger,
+            confirm_label: confirm_label.to_string(),
+            cancel_label: strings().btn_cancel.to_string(),
+            hover: None,
+            pressed: None,
+            done: false,
+            result: FormDialogResult::Cancel,
+        });
+        let mut y = top;
+        let edit_class = wide("EDIT");
+        let edit_style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32;
+        for (label, value) in fields {
+            let frame = RECT { left: sc(24), top: y + label_h + label_gap, right: w - sc(24), bottom: y + label_h + label_gap + field_h };
+            let text_h = {
+                let dc = GetDC(hwnd);
+                let old = SelectObject(dc, font as HGDIOBJ);
+                let mut tm: TEXTMETRICW = std::mem::zeroed();
+                let ok = GetTextMetricsW(dc, &mut tm);
+                SelectObject(dc, old);
+                ReleaseDC(hwnd, dc);
+                if ok != 0 { tm.tmHeight + sc(2) } else { sc(18) }
+            };
+            let ey = frame.top + ((frame.bottom - frame.top - text_h) / 2).max(0);
+            let value_w = wide(value);
+            let edit = CreateWindowExW(
+                0, edit_class.as_ptr(), value_w.as_ptr(), edit_style,
+                frame.left, ey, frame.right - frame.left, text_h,
+                hwnd, (state.fields.len() + 1) as isize as HMENU, instance, ptr::null(),
+            );
+            if edit.is_null() { continue; }
+            SendMessageW(edit, WM_SETFONT, font as usize, 1);
+            let r = sc(5) * 2;
+            let rgn = CreateRoundRectRgn(0, 0, frame.right - frame.left + 1, text_h + 1, r, r);
+            if !rgn.is_null() { SetWindowRgn(edit, rgn, 1); }
+            SetWindowSubclass(edit, Some(form_edit_subclass), 1, 0);
+            state.fields.push(FormField { label: label.clone(), edit, frame });
+            state.edges.push(edit);
+            y = frame.bottom + field_gap;
+        }
+        let state_ptr = &mut *state as *mut FormDialogState;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+        center_dialog(owner, hwnd);
+        if !owner.is_null() { EnableWindow(owner, 0); }
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        if let Some(first) = state.edges.first() {
+            SetFocus(*first);
+            SendMessageW(*first, EM_SETSEL, 0, -1);
+        } else {
+            SetFocus(hwnd);
+        }
+        let mut msg: MSG = std::mem::zeroed();
+        loop {
+            let ret = GetMessageW(&mut msg, ptr::null_mut(), 0, 0);
+            if ret <= 0 { break; }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            if state.done { break; }
+        }
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        DestroyWindow(hwnd);
+        if !owner.is_null() {
+            EnableWindow(owner, 1);
+            SetForegroundWindow(owner);
+        }
+        DeleteObject(state.font as HGDIOBJ);
+        DeleteObject(state.label_font as HGDIOBJ);
+        DeleteObject(state.input_brush as HGDIOBJ);
+        std::mem::replace(&mut state.result, FormDialogResult::Cancel)
+    }
+}
+
+unsafe extern "system" fn form_edit_subclass(
+    hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id: usize, _data: usize,
+) -> LRESULT {
+    unsafe {
+        let dialog = GetParent(hwnd);
+        match msg {
+            WM_KEYDOWN => {
+                match wparam as u16 {
+                    VK_ESCAPE => {
+                        PostMessageW(dialog, WM_CLOSE, 0, 0);
+                        return 0;
+                    }
+                    VK_TAB => {
+                        let p = GetWindowLongPtrW(dialog, GWLP_USERDATA) as *mut FormDialogState;
+                        if !p.is_null() && !(*p).edges.is_empty() {
+                            let edges = &(*p).edges;
+                            let idx = edges.iter().position(|e| *e == hwnd).unwrap_or(0);
+                            let shift = (GetKeyState(0x10) as u16 & 0x8000) != 0;
+                            let next = if shift {
+                                if idx == 0 { edges.len() - 1 } else { idx - 1 }
+                            } else {
+                                (idx + 1) % edges.len()
+                            };
+                            let target = edges[next];
+                            SetFocus(target);
+                            SendMessageW(target, EM_SETSEL, 0, -1);
+                        }
+                        return 0;
+                    }
+                    _ => {}
+                }
+            }
+            WM_CHAR => {
+                let ch = wparam as u32;
+                if ch == 0x0D {
+                    PostMessageW(dialog, WM_DIALOG_CONFIRM, 0, 0);
+                    return 0;
+                }
+                if ch == 0x09 {
+                    return 0;
+                }
+            }
+            WM_SETFOCUS | WM_KILLFOCUS => {
+                InvalidateRect(dialog, ptr::null(), 0);
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+}
+
+unsafe extern "system" fn form_dialog_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_NCDESTROY => {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_PAINT => {
+                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut FormDialogState;
+                if p.is_null() { return DefWindowProcW(hwnd, msg, wparam, lparam); }
+                let st = &*p;
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let w = rc.right;
+                let h = rc.bottom;
+                let pal = Palette::new(st.dark);
+                let mem = CreateCompatibleDC(hdc);
+                let bmp = CreateCompatibleBitmap(hdc, w, h);
+                let old_bmp = SelectObject(mem, bmp);
+                let bg = CreateSolidBrush(pal.window_bg);
+                FillRect(mem, &rc, bg);
+                DeleteObject(bg);
+                let sc = dialog_sc(st.dpi);
+                let focus = GetFocus();
+                let pad = sc(1).max(1);
+                for field in &st.fields {
+                    let mut lr = RECT {
+                        left: field.frame.left, top: field.frame.top - sc(18) - sc(2),
+                        right: field.frame.right, bottom: field.frame.top - sc(2),
+                    };
+                    lr.bottom = field.frame.top - sc(4);
+                    lr.top = lr.bottom - sc(18);
+                    draw_text(mem, &field.label, lr, pal.muted, st.label_font,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                    let outer = RECT {
+                        left: field.frame.left - pad, top: field.frame.top - pad,
+                        right: field.frame.right + pad, bottom: field.frame.bottom + pad,
+                    };
+                    let border = if focus == field.edit { pal.primary } else { pal.input_border };
+                    draw_field_frame(mem, outer, sc(5) + pad, pal.input_bg, border, pad);
+                }
+                for (id, r, label, kind) in form_buttons(st, w, h) {
+                    draw_button(mem, r, &label, &pal, st.font,
+                        st.hover == Some(id), st.pressed == Some(id), false, false, kind);
+                }
+                BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+                SelectObject(mem, old_bmp);
+                DeleteObject(bmp);
+                DeleteDC(mem);
+                EndPaint(hwnd, &ps);
+                0
+            }
+            WM_CTLCOLOREDIT => {
+                let hdc = wparam as HDC;
+                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut FormDialogState;
+                if p.is_null() { return DefWindowProcW(hwnd, msg, wparam, lparam); }
+                let pal = Palette::new((*p).dark);
+                SetTextColor(hdc, pal.text);
+                SetBkColor(hdc, pal.input_bg);
+                SetBkMode(hdc, TRANSPARENT as i32);
+                (*p).input_brush as LRESULT
+            }
+            WM_MOUSEMOVE => {
+                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut FormDialogState;
+                if p.is_null() { return 0; }
+                let st = &mut *p;
+                let x = crate::loword_lparam(lparam) as i16 as i32;
+                let y = crate::hiword_lparam(lparam) as i16 as i32;
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let hit = form_buttons(st, rc.right, rc.bottom).into_iter()
+                    .find(|(_, r, _, _)| point_in(*r, x, y)).map(|(id, _, _, _)| id);
+                if st.hover != hit {
+                    st.hover = hit;
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+                let mut tme: TRACKMOUSEEVENT = std::mem::zeroed();
+                tme.cbSize = std::mem::size_of::<TRACKMOUSEEVENT>() as u32;
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = hwnd;
+                TrackMouseEvent(&mut tme);
+                0
+            }
+            WM_MOUSELEAVE => {
+                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut FormDialogState;
+                if !p.is_null() && (*p).hover.take().is_some() {
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+                0
+            }
+            WM_LBUTTONDOWN => {
+                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut FormDialogState;
+                if p.is_null() { return 0; }
+                let st = &mut *p;
+                let x = crate::loword_lparam(lparam) as i16 as i32;
+                let y = crate::hiword_lparam(lparam) as i16 as i32;
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let hit = form_buttons(st, rc.right, rc.bottom).into_iter()
+                    .find(|(_, r, _, _)| point_in(*r, x, y)).map(|(id, _, _, _)| id);
+                if hit.is_none() {
+                    SetFocus(hwnd);
+                }
+                st.pressed = hit;
+                InvalidateRect(hwnd, ptr::null(), 0);
+                0
+            }
+            WM_LBUTTONUP => {
+                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut FormDialogState;
+                if p.is_null() { return 0; }
+                let st = &mut *p;
+                let x = crate::loword_lparam(lparam) as i16 as i32;
+                let y = crate::hiword_lparam(lparam) as i16 as i32;
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let hit = form_buttons(st, rc.right, rc.bottom).into_iter()
+                    .find(|(_, r, _, _)| point_in(*r, x, y)).map(|(id, _, _, _)| id);
+                let pressed = st.pressed.take();
+                if hit.is_some() && hit == pressed {
+                    match hit {
+                        Some(1) => form_cancel(hwnd, st),
+                        Some(2) => form_confirm(hwnd, st),
+                        Some(3) => {
+                            let vals = form_field_texts(st);
+                            if let Some(callback) = st.action.as_mut() {
+                                callback(&vals);
+                            }
+                        }
+                        Some(4) => {
+                            st.result = FormDialogResult::Danger;
+                            st.done = true;
+                            PostMessageW(hwnd, WM_NULL, 0, 0);
+                        }
+                        _ => {}
+                    }
+                }
+                InvalidateRect(hwnd, ptr::null(), 0);
+                0
+            }
+            WM_DIALOG_CONFIRM => {
+                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut FormDialogState;
+                if !p.is_null() { form_confirm(hwnd, &mut *p); }
+                0
+            }
+            WM_KEYDOWN => {
+                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut FormDialogState;
+                if !p.is_null() {
+                    let st = &mut *p;
+                    match wparam as u16 {
+                        VK_ESCAPE => form_cancel(hwnd, st),
+                        VK_RETURN => form_confirm(hwnd, st),
+                        VK_TAB => {
+                            if let Some(first) = st.edges.first() {
+                                SetFocus(*first);
+                                SendMessageW(*first, EM_SETSEL, 0, -1);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                0
+            }
+            WM_CLOSE => {
+                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut FormDialogState;
+                if !p.is_null() { form_cancel(hwnd, &mut *p); }
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
 }

@@ -23,7 +23,7 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::Dialogs::*;
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, WM_MOUSELEAVE};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -73,30 +73,16 @@ const ID_CANCEL: u16 = 401;
 const ID_TTS_ENGINE_LIST: u16 = 500;
 const ID_TTS_ENGINE_UP: u16 = 502;
 const ID_TTS_ENGINE_DOWN: u16 = 503;
-const ID_TTS_LOCAL_VOICE: u16 = 504;
-const ID_TTS_BAIDU_KEY: u16 = 505;
-const ID_TTS_BAIDU_SECRET: u16 = 506;
-const ID_TTS_BAIDU_PER: u16 = 507;
+const ID_TTS_ENGINE_CONFIGURE: u16 = 518;
 const ID_TTS_LANG_LIST: u16 = 510;
 const ID_TTS_LANG_ADD: u16 = 512;
-const ID_TTS_LANG_REMOVE: u16 = 513;
-const ID_TTS_RATE: u16 = 514;
-const ID_TTS_PITCH: u16 = 515;
-const ID_TTS_PREVIEW: u16 = 516;
-const ID_TTS_LANG_ADD_PICK: u16 = 517;
-const ID_TTS_LOCAL_LABEL: u16 = 540;
-const ID_TTS_BAIDU_KEY_LABEL: u16 = 541;
-const ID_TTS_BAIDU_SECRET_LABEL: u16 = 542;
-const ID_TTS_BAIDU_PER_LABEL: u16 = 543;
-const ID_TTS_EXTRA_HINT: u16 = 544;
-const ID_TTS_LANG_TUNE_LBL: u16 = 545;
+const ID_TTS_LANG_EDIT: u16 = 519;
 
 // Online engines page controls.
 const ID_ONLINE_LIST: u16 = 520;
 const ID_ONLINE_UP: u16 = 522;
 const ID_ONLINE_DOWN: u16 = 523;
-const ID_ONLINE_ADD_INDEX: u16 = 524;
-const ID_ONLINE_ADD_DEEPSEEK: u16 = 525;
+const ID_ONLINE_ADD: u16 = 524;
 const ID_ONLINE_REMOVE: u16 = 526;
 const ID_ONLINE_NAME: u16 = 530;
 const ID_ONLINE_API_BASE: u16 = 531;
@@ -138,11 +124,11 @@ fn is_toggle_id(id: u16) -> bool {
 }
 
 fn is_picker_id(id: u16) -> bool {
-    matches!(id, ID_THEME | ID_ANKI_FONT | ID_TTS_LOCAL_VOICE | ID_TTS_LANG_ADD_PICK | ID_ONLINE_MODEL_PICK)
+    matches!(id, ID_THEME | ID_ANKI_FONT | ID_ONLINE_MODEL_PICK)
 }
 
 fn is_setting_edit_id(id: u16) -> bool {
-    matches!(id, 200..=217 | 505..=515 | 530..=536)
+    matches!(id, 200..=217 | 530..=536)
 }
 
 fn is_field_frame_id(id: u16) -> bool {
@@ -154,6 +140,7 @@ const LB_RESETCONTENT: u32 = 0x0184;
 const LB_SETCURSEL: u32 = 0x0186;
 const LB_GETCURSEL: u32 = 0x0188;
 const LBN_SELCHANGE: usize = 1;
+const LBN_DBLCLK: usize = 2;
 const CBN_SELCHANGE: usize = 1;
 const CB_ADDSTRING: u32 = 0x0143;
 const CB_GETCURSEL: u32 = 0x0147;
@@ -460,7 +447,7 @@ pub fn show_settings(
     init_pickers(hwnd);
     refresh_tts_engine_list(hwnd);
     refresh_tts_langs(hwnd);
-    load_tts_fields(hwnd);
+    sync_tts_controls(hwnd);
     refresh_online_list(hwnd);
     load_online_fields(hwnd);
     apply_page(hwnd, 0);
@@ -669,60 +656,34 @@ fn create_controls(
     add!(out, parent, instance, font, "EDIT", &values.ocr_hotkey, edit_style, ID_OCR_HOTKEY, PAGE_GENERAL, 400, 410, 180, 30);
     button(&mut out, parent, instance, font, ID_OCR_BIND, t.btn_bind_hotkey, PAGE_GENERAL, 590, 410, 114, 30);
 
-    // Page 3: audio / TTS. Grouped cards mirror WinUI's SettingsCard pattern:
-    // playback actions, engine selection + selected-engine configuration, then
-    // per-language list + tuning. Engine-specific fields are hidden unless that
-    // engine is selected (Android TtsSettingsActivity shows localEngineRow only
-    // for Local, baiduKeysRow only for Baidu, nothing for Microsoft).
-    check(&mut out, parent, instance, font, ID_AUTO_PRONOUNCE, t.chk_auto_pronounce, values.auto_pronounce, PAGE_AUDIO, 36, 64, 668, 24);
-    label(&mut out, parent, instance, font, t.lbl_volume, PAGE_AUDIO, 36, 96, 84, 24);
-    add!(out, parent, instance, font, "EDIT", &values.volume_percent.to_string(), edit_style, ID_VOLUME, PAGE_AUDIO, 132, 92, 72, 30);
+    // Page 3: audio / TTS. The page keeps only primary controls (auto
+    // pronounce, volume, engine list, language list). Engine details and
+    // per-language tuning open in modal dialogs, matching Android's
+    // TtsSettingsActivity (local voice picker / Baidu keys dialog / language
+    // add dialog) without cramming secondary fields into the page.
+    check(&mut out, parent, instance, font, ID_AUTO_PRONOUNCE, t.chk_auto_pronounce, values.auto_pronounce, PAGE_AUDIO, 36, 68, 668, 24);
+    label(&mut out, parent, instance, font, t.lbl_volume, PAGE_AUDIO, 36, 100, 84, 24);
+    add!(out, parent, instance, font, "EDIT", &values.volume_percent.to_string(), edit_style, ID_VOLUME, PAGE_AUDIO, 132, 96, 72, 30);
 
-    label(&mut out, parent, instance, font, t.lbl_tts_engines, PAGE_AUDIO, 36, 152, 500, 22);
-    list(&mut out, parent, instance, font, ID_TTS_ENGINE_LIST, PAGE_AUDIO, 36, 180, 320, 128);
-    button(&mut out, parent, instance, font, ID_TTS_ENGINE_UP, t.btn_up, PAGE_AUDIO, 36, 314, 155, 30);
-    button(&mut out, parent, instance, font, ID_TTS_ENGINE_DOWN, t.btn_down, PAGE_AUDIO, 201, 314, 155, 30);
+    label(&mut out, parent, instance, font, t.lbl_tts_engines, PAGE_AUDIO, 36, 160, 668, 22);
+    list(&mut out, parent, instance, font, ID_TTS_ENGINE_LIST, PAGE_AUDIO, 36, 188, 668, 120);
+    button(&mut out, parent, instance, font, ID_TTS_ENGINE_UP, t.btn_up, PAGE_AUDIO, 36, 316, 146, 30);
+    button(&mut out, parent, instance, font, ID_TTS_ENGINE_DOWN, t.btn_down, PAGE_AUDIO, 194, 316, 146, 30);
+    button(&mut out, parent, instance, font, ID_TTS_ENGINE_CONFIGURE, t.btn_configure_engine, PAGE_AUDIO, 352, 316, 352, 30);
 
-    // Selected-engine configuration, top-aligned with the engine list.
-    add!(out, parent, instance, font, "STATIC", t.lbl_local_voice, WS_CHILD | WS_VISIBLE,
-        ID_TTS_LOCAL_LABEL, PAGE_AUDIO, 384, 184, 96, 24);
-    picker(&mut out, parent, instance, font, ID_TTS_LOCAL_VOICE, PAGE_AUDIO, 484, 180, 220, 30);
-    add!(out, parent, instance, font, "STATIC", t.lbl_baidu_key, WS_CHILD | WS_VISIBLE,
-        ID_TTS_BAIDU_KEY_LABEL, PAGE_AUDIO, 384, 184, 96, 24);
-    add!(out, parent, instance, font, "EDIT", &values.tts_baidu_api_key, edit_style,
-        ID_TTS_BAIDU_KEY, PAGE_AUDIO, 484, 180, 220, 30);
-    add!(out, parent, instance, font, "STATIC", t.lbl_baidu_secret, WS_CHILD | WS_VISIBLE,
-        ID_TTS_BAIDU_SECRET_LABEL, PAGE_AUDIO, 384, 232, 96, 24);
-    add!(out, parent, instance, font, "EDIT", &values.tts_baidu_secret_key, edit_style,
-        ID_TTS_BAIDU_SECRET, PAGE_AUDIO, 484, 228, 220, 30);
-    add!(out, parent, instance, font, "STATIC", t.lbl_baidu_per, WS_CHILD | WS_VISIBLE,
-        ID_TTS_BAIDU_PER_LABEL, PAGE_AUDIO, 384, 280, 96, 24);
-    add!(out, parent, instance, font, "EDIT", &values.tts_baidu_per.to_string(), edit_style,
-        ID_TTS_BAIDU_PER, PAGE_AUDIO, 484, 276, 120, 30);
-    add!(out, parent, instance, font, "STATIC", t.tts_no_extra_config, WS_CHILD | WS_VISIBLE,
-        ID_TTS_EXTRA_HINT, PAGE_AUDIO, 384, 184, 320, 24);
-
-    // Per-engine enabled languages and tuning.
-    label(&mut out, parent, instance, font, t.lbl_tts_languages, PAGE_AUDIO, 36, 376, 320, 22);
-    list(&mut out, parent, instance, font, ID_TTS_LANG_LIST, PAGE_AUDIO, 36, 406, 320, 86);
-    picker(&mut out, parent, instance, font, ID_TTS_LANG_ADD_PICK, PAGE_AUDIO, 36, 498, 132, 30);
-    button(&mut out, parent, instance, font, ID_TTS_LANG_ADD, t.btn_add, PAGE_AUDIO, 176, 498, 66, 30);
-    button(&mut out, parent, instance, font, ID_TTS_LANG_REMOVE, t.btn_remove, PAGE_AUDIO, 248, 498, 72, 30);
-    label(&mut out, parent, instance, font, t.lbl_rate, PAGE_AUDIO, 384, 380, 40, 24);
-    add!(out, parent, instance, font, "EDIT", "1.0", edit_style, ID_TTS_RATE, PAGE_AUDIO, 428, 376, 64, 30);
-    label(&mut out, parent, instance, font, t.lbl_pitch, PAGE_AUDIO, 504, 380, 40, 24);
-    add!(out, parent, instance, font, "EDIT", "1.0", edit_style, ID_TTS_PITCH, PAGE_AUDIO, 548, 376, 64, 30);
-    button(&mut out, parent, instance, font, ID_TTS_PREVIEW, t.btn_preview, PAGE_AUDIO, 622, 376, 82, 30);
-    label(&mut out, parent, instance, font, t.hint_tts_scale, PAGE_AUDIO, 384, 420, 316, 44);
+    label(&mut out, parent, instance, font, t.lbl_tts_languages, PAGE_AUDIO, 36, 380, 668, 22);
+    list(&mut out, parent, instance, font, ID_TTS_LANG_LIST, PAGE_AUDIO, 36, 408, 668, 90);
+    button(&mut out, parent, instance, font, ID_TTS_LANG_ADD, t.btn_add_language, PAGE_AUDIO, 36, 504, 176, 30);
+    button(&mut out, parent, instance, font, ID_TTS_LANG_EDIT, t.btn_edit_language, PAGE_AUDIO, 220, 504, 220, 30);
 
     // Page 4: online translation engines. Two clean columns: list + toolbar
-    // on the left, editable engine fields on the right.
+    // on the left, editable engine fields on the right. A single primary Add
+    // button opens a choice dialog built from the available templates.
     label(&mut out, parent, instance, font, t.lbl_online_engines, PAGE_NETWORK, 36, 72, 660, 22);
     list(&mut out, parent, instance, font, ID_ONLINE_LIST, PAGE_NETWORK, 36, 102, 260, 300);
     button(&mut out, parent, instance, font, ID_ONLINE_UP, t.btn_up, PAGE_NETWORK, 36, 410, 125, 30);
     button(&mut out, parent, instance, font, ID_ONLINE_DOWN, t.btn_down, PAGE_NETWORK, 171, 410, 125, 30);
-    button(&mut out, parent, instance, font, ID_ONLINE_ADD_INDEX, t.btn_add_index, PAGE_NETWORK, 36, 446, 125, 30);
-    button(&mut out, parent, instance, font, ID_ONLINE_ADD_DEEPSEEK, t.btn_add_deepseek, PAGE_NETWORK, 171, 446, 125, 30);
+    button(&mut out, parent, instance, font, ID_ONLINE_ADD, t.btn_add, PAGE_NETWORK, 36, 446, 260, 30);
     button(&mut out, parent, instance, font, ID_ONLINE_REMOVE, t.btn_remove, PAGE_NETWORK, 36, 482, 260, 30);
 
     label(&mut out, parent, instance, font, t.lbl_online_name, PAGE_NETWORK, 328, 100, 200, 20);
@@ -803,6 +764,16 @@ fn create_controls(
         }
     }
 
+    // List rows carry their own iced-style toggler. Handle its hit region on
+    // WM_LBUTTONDOWN directly in coordinates, so clicking the switch works even
+    // when the row is already selected (LBN_SELCHANGE does not fire then).
+    for id in [ID_LIST, ID_TTS_ENGINE_LIST, ID_ONLINE_LIST] {
+        let h = control_id(&out, id);
+        if !h.is_null() {
+            unsafe { SetWindowSubclass(h, Some(list_switch_subclass), id as usize, 0); }
+        }
+    }
+
     let list = out.iter().find(|c| c.id == ID_LIST).map(|c| c.hwnd.0).unwrap_or(ptr::null_mut());
     for row in rows { list_add(list, row); }
     out
@@ -828,6 +799,49 @@ unsafe extern "system" fn single_line_edit_subclass(
             let parent = GetParent(hwnd);
             if !parent.is_null() { SetFocus(parent); }
             return 0;
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+}
+
+/// iced-style pointer handling for list rows: the row toggler is a hit region
+/// checked from the mouse-down coordinates, not from key state or cursor
+/// globals. Consuming the press keeps the native list selection unchanged.
+unsafe extern "system" fn list_switch_subclass(
+    hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM,
+    _id: usize, _data: usize,
+) -> LRESULT {
+    unsafe {
+        if msg == WM_LBUTTONDOWN {
+            let parent = GetParent(hwnd);
+            let id = with_state(parent, |st| {
+                st.controls.iter().find(|c| c.hwnd.0 == hwnd).map(|c| c.id)
+            }).flatten();
+            if let Some(id) = id {
+                let x = crate::loword_lparam(lparam) as i16 as i32;
+                let y = crate::hiword_lparam(lparam) as i16 as i32;
+                let r = SendMessageW(hwnd, 0x01A9, 0, lparam); // LB_ITEMFROMPOINT
+                let outside = ((r >> 16) & 0xFFFF) != 0;
+                if !outside {
+                    let item = (r & 0xFFFF) as usize;
+                    let mut rc: RECT = std::mem::zeroed();
+                    let ok = SendMessageW(hwnd, 0x0198, item, &mut rc as *mut RECT as LPARAM) != -1;
+                    if ok {
+                        let sr = switch_rect(rc);
+                        let pad = s(6);
+                        if x >= sr.left - pad && x <= sr.right + pad && y >= rc.top && y < rc.bottom {
+                            SetFocus(parent);
+                            match id {
+                                ID_LIST => { if toggle_dict_at(parent, item) { schedule_emit(parent); } }
+                                ID_TTS_ENGINE_LIST => { if toggle_tts_engine_at(parent, item) { schedule_emit(parent); } }
+                                ID_ONLINE_LIST => { if toggle_online_at(parent, item) { schedule_emit(parent); } }
+                                _ => {}
+                            }
+                            return 0;
+                        }
+                    }
+                }
+            }
         }
         DefSubclassProc(hwnd, msg, wparam, lparam)
     }
@@ -938,14 +952,6 @@ fn picker_apply_result(hwnd: HWND, id: u16, index: usize) {
         ID_THEME | ID_ANKI_FONT => {
             schedule_emit(hwnd);
         }
-        ID_TTS_LOCAL_VOICE => {
-            flush_tts(hwnd);
-            refresh_tts_langs(hwnd);
-            load_tts_fields(hwnd);
-            update_tts_visibility(hwnd);
-            schedule_emit(hwnd);
-        }
-        ID_TTS_LANG_ADD_PICK => {}
         ID_ONLINE_MODEL_PICK => {
             let chosen = with_state(hwnd, |st| st.choices.get(&id).and_then(|c| c.items.get(c.selected).cloned())).flatten();
             if let Some(model) = chosen {
@@ -986,7 +992,7 @@ fn switch_page(hwnd: HWND, index: u8) {
     if index >= PAGE_ORDER.len() as u8 { return; }
     apply_page(hwnd, index);
     match index {
-        2 => { refresh_tts_engine_list(hwnd); refresh_tts_langs(hwnd); load_tts_fields(hwnd); update_tts_visibility(hwnd); }
+        2 => { refresh_tts_engine_list(hwnd); refresh_tts_langs(hwnd); sync_tts_controls(hwnd); }
         3 => { refresh_online_list(hwnd); load_online_fields(hwnd); }
         _ => {}
     }
@@ -1005,32 +1011,24 @@ fn sync_renderer_controls(hwnd: HWND) {
     unsafe { InvalidateRect(hwnd, ptr::null(), 0); }
 }
 
-/// Engine-specific fields are shown only for the selected engine, matching
-/// Android's `updateDetailRows` (local engine row / Baidu keys / none for
-/// Microsoft) instead of graying out unrelated controls side by side.
-fn update_tts_visibility(hwnd: HWND) {
-    let Some((page, engine)) = with_state(hwnd, |st| (st.active_page, st.values.tts_selected_engine.clone())) else { return; };
-    if PAGE_ORDER.get(page as usize).copied() != Some(PAGE_AUDIO) { return; }
-    let local = engine == "local";
-    let baidu = engine == "baidu";
-    let ms = engine == "microsoft";
-    let pairs = [
-        (ID_TTS_LOCAL_LABEL, local),
-        (ID_TTS_LOCAL_VOICE, local),
-        (ID_TTS_BAIDU_KEY_LABEL, baidu),
-        (ID_TTS_BAIDU_KEY, baidu),
-        (ID_TTS_BAIDU_SECRET_LABEL, baidu),
-        (ID_TTS_BAIDU_SECRET, baidu),
-        (ID_TTS_BAIDU_PER_LABEL, baidu),
-        (ID_TTS_BAIDU_PER, baidu),
-        (ID_TTS_EXTRA_HINT, ms),
-    ];
-    for (id, visible) in pairs {
-        let h = control_hwnd(hwnd, id);
-        if !h.is_null() {
-            unsafe { ShowWindow(h, if visible { SW_SHOW } else { SW_HIDE }) };
+/// Only the selected engine's configuration entry is meaningful; Microsoft
+/// online speech needs no extra credentials, so its Configure button is
+/// disabled (Android shows no detail row for it).
+fn sync_tts_controls(hwnd: HWND) {
+    let engine = with_state(hwnd, |st| st.values.tts_selected_engine.clone()).unwrap_or_default();
+    let configure = control_hwnd(hwnd, ID_TTS_ENGINE_CONFIGURE);
+    if !configure.is_null() {
+        let enabled = engine != "microsoft";
+        unsafe {
+            EnableWindow(configure, enabled as i32);
+            InvalidateRect(configure, ptr::null(), 0);
         }
     }
+    unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+}
+
+fn update_tts_visibility(hwnd: HWND) {
+    sync_tts_controls(hwnd);
 }
 
 fn list_label(row: &DictRow) -> String {
@@ -1232,84 +1230,26 @@ fn available_languages(engine: &str, values: &SettingsValues) -> Vec<String> {
 }
 
 fn refresh_tts_langs(hwnd: HWND) {
-    let Some((enabled, available, selected_index)) = with_state(hwnd, |st| {
+    let enabled = with_state(hwnd, |st| {
         let engine = st.values.tts_selected_engine.clone();
         let enabled = st.values.tts_languages.get(&engine).cloned().unwrap_or_default();
         if !matches!(&st.selected_lang, Some(tag) if enabled.iter().any(|e| e == tag)) {
             st.selected_lang = enabled.first().cloned();
         }
-        let selected_index = st.selected_lang.as_ref().and_then(|tag| enabled.iter().position(|e| e == tag));
-        let available = available_languages(&engine, &st.values);
-        (enabled, available, selected_index)
-    }) else { return; };
-    fill_list(control_hwnd(hwnd, ID_TTS_LANG_LIST), &enabled, selected_index);
-    set_picker(hwnd, ID_TTS_LANG_ADD_PICK, available, 0);
-}
-
-fn load_tts_fields(hwnd: HWND) {
-    let Some((engine, lang, voices, voice_name, baidu_key, baidu_secret, baidu_per, rate, pitch)) =
-        with_state(hwnd, |st| {
-            let engine = st.values.tts_selected_engine.clone();
-            let lang = st.selected_lang.clone();
-            let key = lang.as_ref().map(|tag| format!("{engine}:{tag}"));
-            let rate = key.as_ref().and_then(|k| st.values.tts_rate.get(k).copied()).unwrap_or(1.0);
-            let pitch = key.as_ref().and_then(|k| st.values.tts_pitch.get(k).copied()).unwrap_or(1.0);
-            (
-                engine,
-                lang,
-                st.values.local_voices.clone(),
-                st.values.tts_local_engine.clone(),
-                st.values.tts_baidu_api_key.clone(),
-                st.values.tts_baidu_secret_key.clone(),
-                st.values.tts_baidu_per,
-                rate,
-                pitch,
-            )
-        })
-    else { return; };
-    let t = strings();
-    let mut voice_items = vec![t.tts_voice_default.to_string()];
-    let mut voice_index = 0usize;
-    for (i, v) in voices.iter().enumerate() {
-        voice_items.push(format!("{} ({})", v.name, v.culture));
-        if voice_name_matches(&v.name, &voice_name) {
-            voice_index = i + 1;
-        }
-    }
-    set_picker(hwnd, ID_TTS_LOCAL_VOICE, voice_items, voice_index);
-    set_text(hwnd, ID_TTS_BAIDU_KEY, &baidu_key);
-    set_text(hwnd, ID_TTS_BAIDU_SECRET, &baidu_secret);
-    set_text(hwnd, ID_TTS_BAIDU_PER, &baidu_per.to_string());
-    set_text(hwnd, ID_TTS_RATE, &fmt_num(rate));
-    set_text(hwnd, ID_TTS_PITCH, &fmt_num(pitch));
-    let has_lang = lang.is_some();
-    unsafe {
-        EnableWindow(control_hwnd(hwnd, ID_TTS_RATE), has_lang as i32);
-        EnableWindow(control_hwnd(hwnd, ID_TTS_PITCH), has_lang as i32);
-        EnableWindow(control_hwnd(hwnd, ID_TTS_PREVIEW), has_lang as i32);
-    }
-    update_tts_visibility(hwnd);
-    unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
-}
-
-fn preview_tts(hwnd: HWND) {
-    flush_tts(hwnd);
-    let request = with_state(hwnd, |st| {
-        let engine = st.values.tts_selected_engine.clone();
-        let tag = st.selected_lang.clone()?;
-        let key = format!("{engine}:{tag}");
-        Some(PreviewRequest {
-            engine,
-            tag,
-            rate: st.values.tts_rate.get(&key).copied().unwrap_or(1.0),
-            pitch: st.values.tts_pitch.get(&key).copied().unwrap_or(1.0),
-            baidu_api_key: st.values.tts_baidu_api_key.clone(),
-            baidu_secret_key: st.values.tts_baidu_secret_key.clone(),
-            baidu_per: st.values.tts_baidu_per,
-            local_engine: st.values.tts_local_engine.clone(),
-        })
+        enabled
+    }).unwrap_or_default();
+    let selected_index = with_state(hwnd, |st| {
+        st.selected_lang.as_ref().and_then(|tag| enabled.iter().position(|e| e == tag))
     }).flatten();
-    let Some(request) = request else { return; };
+    fill_list(control_hwnd(hwnd, ID_TTS_LANG_LIST), &enabled, selected_index);
+    sync_tts_controls(hwnd);
+}
+
+fn flush_tts(_hwnd: HWND) {}
+
+/// Build the preview request from the current settings snapshot; unsaved
+/// dialog values are passed separately by the dialogs.
+fn trigger_preview(hwnd: HWND, request: PreviewRequest) {
     let callback = with_state(hwnd, |st| st.preview.take()).flatten();
     if let Some(callback) = &callback {
         callback(request);
@@ -1317,148 +1257,188 @@ fn preview_tts(hwnd: HWND) {
     with_state(hwnd, |st| st.preview = callback);
 }
 
-fn flush_tts(hwnd: HWND) {    let rate_text = text_of(hwnd, ID_TTS_RATE);
-    let pitch_text = text_of(hwnd, ID_TTS_PITCH);
-    let key_text = text_of(hwnd, ID_TTS_BAIDU_KEY);
-    let secret_text = text_of(hwnd, ID_TTS_BAIDU_SECRET);
-    let per_text = text_of(hwnd, ID_TTS_BAIDU_PER);
-    let voice_idx = picker_index(hwnd, ID_TTS_LOCAL_VOICE) as isize;
-    let snapshot = with_state(hwnd, |st| {
-        (
-            st.values.tts_selected_engine.clone(),
-            st.selected_lang.clone(),
+fn configure_local_voice(hwnd: HWND) {
+    let Some((voices, current, dark)) = with_state(hwnd, |st| {
+        Some((
             st.values.local_voices.clone(),
-        )
-    });
-    let Some((engine, lang, voices)) = snapshot else { return; };
-    with_state(hwnd, |st| {
-        st.values.tts_baidu_api_key = key_text;
-        st.values.tts_baidu_secret_key = secret_text;
-        if let Ok(per) = per_text.trim().parse::<i32>() {
-            st.values.tts_baidu_per = per.max(1);
-        } else if per_text.trim().is_empty() {
-            st.values.tts_baidu_per = 4119;
+            st.values.tts_local_engine.clone(),
+            st.dark,
+        ))
+    }).flatten() else { return; };
+    let t = strings();
+    let mut items = vec![t.tts_voice_default.to_string()];
+    let mut selected = 0usize;
+    for (i, voice) in voices.iter().enumerate() {
+        items.push(format!("{} ({})", voice.name, voice.culture));
+        if voice_name_matches(&voice.name, &current) {
+            selected = i + 1;
         }
-        if voice_idx >= 0 {
-            if voice_idx == 0 {
-                st.values.tts_local_engine.clear();
-                st.values.tts_local_engine_label = strings().tts_voice_default.to_string();
-            } else if let Some(voice) = voices.get((voice_idx - 1) as usize) {
-                st.values.tts_local_engine = voice.name.clone();
-                st.values.tts_local_engine_label = format!("{} ({})", voice.name, voice.culture);
-            }
-        }
-        if let Some(lang) = lang {
-            let key = format!("{engine}:{lang}");
-            let rate = rate_text.trim().parse::<f32>().unwrap_or(1.0).clamp(0.5, 2.0);
-            let pitch = pitch_text.trim().parse::<f32>().unwrap_or(1.0).clamp(0.5, 1.5);
-            st.values.tts_rate.insert(key.clone(), rate);
-            st.values.tts_pitch.insert(key, pitch);
-        }
-    });
-}
-
-fn normalize_enabled_engines(state: &mut State) {
-    let order = state.values.tts_engine_order.clone();
-    let enabled = &state.values.tts_enabled_engines;
-    state.values.tts_enabled_engines = order.into_iter()
-        .filter(|key| enabled.iter().any(|e| e == key))
-        .collect();
-}
-
-fn handle_tts_engine_selected(hwnd: HWND) {
-    let Some(index) = list_selected(hwnd, ID_TTS_ENGINE_LIST) else { return; };
-    flush_tts(hwnd);
-    let changed = with_state(hwnd, |st| {
-        let Some(key) = st.values.tts_engine_order.get(index).cloned() else { return; };
-        if st.values.tts_selected_engine == key { return; }
-        st.values.tts_selected_engine = normalize_engine_key(&key);
-        st.selected_lang = st.values.tts_languages.get(&key).and_then(|l| l.first().cloned());
-    });
-    if changed.is_some() {
-        refresh_tts_langs(hwnd);
-        load_tts_fields(hwnd);
-        update_tts_visibility(hwnd);
     }
-}
-
-fn toggle_tts_engine(hwnd: HWND) {
-    let Some(index) = list_selected(hwnd, ID_TTS_ENGINE_LIST) else { return; };
-    flush_tts(hwnd);
+    let Some(index) = ui::list_dialog(hwnd, dark, t.lbl_local_voice, &items, selected, t.btn_save) else { return; };
     with_state(hwnd, |st| {
-        let Some(key) = st.values.tts_engine_order.get(index).cloned() else { return; };
-        if st.values.tts_enabled_engines.iter().any(|e| *e == key) {
-            st.values.tts_enabled_engines.retain(|e| *e != key);
-        } else {
-            st.values.tts_enabled_engines.push(key);
+        if index == 0 {
+            st.values.tts_local_engine.clear();
+            st.values.tts_local_engine_label = strings().tts_voice_default.to_string();
+        } else if let Some(voice) = st.values.local_voices.get(index - 1) {
+            st.values.tts_local_engine = voice.name.clone();
+            st.values.tts_local_engine_label = format!("{} ({})", voice.name, voice.culture);
         }
-        normalize_enabled_engines(st);
     });
     refresh_tts_engine_list(hwnd);
     refresh_tts_langs(hwnd);
-    load_tts_fields(hwnd);
-    update_tts_visibility(hwnd);
+    schedule_emit(hwnd);
 }
 
-fn handle_tts_lang_selected(hwnd: HWND) {
-    let Some(index) = list_selected(hwnd, ID_TTS_LANG_LIST) else { return; };
-    let next = with_state(hwnd, |st| {
+fn configure_baidu(hwnd: HWND) {
+    let Some((api_key, secret_key, per, tag, rate, pitch, local_engine, dark)) = with_state(hwnd, |st| {
+        let tag = st.selected_lang.clone().unwrap_or_else(|| "zh-CN".to_string());
+        let key = format!("baidu:{tag}");
+        Some((
+            st.values.tts_baidu_api_key.clone(),
+            st.values.tts_baidu_secret_key.clone(),
+            st.values.tts_baidu_per,
+            tag.clone(),
+            st.values.tts_rate.get(&key).copied().unwrap_or(1.0),
+            st.values.tts_pitch.get(&key).copied().unwrap_or(1.0),
+            st.values.tts_local_engine.clone(),
+            st.dark,
+        ))
+    }).flatten() else { return; };
+    let t = strings();
+    let fields = vec![
+        (t.lbl_baidu_key.to_string(), api_key),
+        (t.lbl_baidu_secret.to_string(), secret_key),
+        (t.lbl_baidu_per.to_string(), per.to_string()),
+    ];
+    let action = Some((t.btn_test.to_string(), Box::new(move |values: &[String]| {
+        let api = values.first().cloned().unwrap_or_default().trim().to_string();
+        let secret = values.get(1).cloned().unwrap_or_default().trim().to_string();
+        let per = values.get(2)
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .filter(|v| *v >= 0)
+            .unwrap_or(4119);
+        let request = PreviewRequest {
+            engine: "baidu".to_string(),
+            tag: tag.clone(),
+            rate,
+            pitch,
+            baidu_api_key: api,
+            baidu_secret_key: secret,
+            baidu_per: per,
+            local_engine: local_engine.clone(),
+        };
+        trigger_preview(hwnd, request);
+    }) as Box<dyn FnMut(&[String])>));
+    let result = ui::form_dialog(hwnd, dark, t.tts_engine_baidu, &fields, action, None, t.btn_save);
+    if let ui::FormDialogResult::Confirm(values) = result {
+        with_state(hwnd, |st| {
+            st.values.tts_baidu_api_key = values.first().cloned().unwrap_or_default().trim().to_string();
+            st.values.tts_baidu_secret_key = values.get(1).cloned().unwrap_or_default().trim().to_string();
+            st.values.tts_baidu_per = values.get(2)
+                .and_then(|v| v.trim().parse::<i32>().ok())
+                .filter(|v| *v >= 0)
+                .unwrap_or(4119);
+        });
+        refresh_tts_engine_list(hwnd);
+        schedule_emit(hwnd);
+    }
+}
+
+fn configure_tts_engine(hwnd: HWND) {
+    let engine = with_state(hwnd, |st| st.values.tts_selected_engine.clone()).unwrap_or_default();
+    match engine.as_str() {
+        "local" => configure_local_voice(hwnd),
+        "baidu" => configure_baidu(hwnd),
+        _ => {
+            let dark = with_state(hwnd, |st| st.dark).unwrap_or(false);
+            let _ = ui::message_dialog(hwnd, strings().tts_engine_microsoft,
+                strings().tts_no_extra_config, dark, false);
+        }
+    }
+}
+
+fn add_tts_language(hwnd: HWND) {
+    let Some((engine, available, dark)) = with_state(hwnd, |st| {
         let engine = st.values.tts_selected_engine.clone();
-        st.values.tts_languages.get(&engine).and_then(|l| l.get(index).cloned())
-    }).flatten();
-    if next.is_none() { return; }
-    flush_tts(hwnd);
-    with_state(hwnd, |st| st.selected_lang = next);
-    load_tts_fields(hwnd);
+        let available = available_languages(&engine, &st.values);
+        Some((engine, available, st.dark))
+    }).flatten() else { return; };
+    let t = strings();
+    if available.is_empty() {
+        let _ = ui::message_dialog(hwnd, t.lbl_tts_languages, t.tts_lang_none, dark, false);
+        return;
+    }
+    let labels: Vec<String> = available.clone();
+    let Some(index) = ui::list_dialog(hwnd, dark, t.lbl_add_language, &labels, 0, t.btn_add) else { return; };
+    let Some(tag) = available.get(index).cloned() else { return; };
+    with_state(hwnd, |st| {
+        st.values.tts_languages.entry(engine).or_default().push(tag.clone());
+        st.selected_lang = Some(tag);
+    });
+    refresh_tts_langs(hwnd);
+    schedule_emit(hwnd);
 }
 
-fn handle_tts_command(hwnd: HWND, id: u16) {
-    match id {
-        ID_TTS_ENGINE_UP | ID_TTS_ENGINE_DOWN => {
-            flush_tts(hwnd);
-            let Some(index) = list_selected(hwnd, ID_TTS_ENGINE_LIST) else { return; };
-            let target = if id == ID_TTS_ENGINE_UP { index.checked_sub(1) } else { Some(index + 1) };
-            let moved = with_state(hwnd, |st| {
-                let target = target.filter(|t| *t < st.values.tts_engine_order.len())?;
-                st.values.tts_engine_order.swap(index, target);
-                normalize_enabled_engines(st);
-                Some(target)
-            }).flatten();
-            if let Some(target) = moved {
-                refresh_tts_engine_list(hwnd);
-                // fill_list selected uses state's engine, now at `target`.
-                let list = control_hwnd(hwnd, ID_TTS_ENGINE_LIST);
-                UPDATING.store(true, Ordering::Relaxed);
-                unsafe { SendMessageW(list, LB_SETCURSEL, target, 0) };
-                UPDATING.store(false, Ordering::Relaxed);
-                refresh_tts_langs(hwnd);
-                load_tts_fields(hwnd);
-            }
-        }
-        ID_TTS_LANG_ADD => {
-            let avail_index = picker_index(hwnd, ID_TTS_LANG_ADD_PICK);
-            let available = with_state(hwnd, |st| {
-                available_languages(&st.values.tts_selected_engine, &st.values)
-            }).unwrap_or_default();
-            let Some(tag) = available.get(avail_index).cloned() else { return; };
-            flush_tts(hwnd);
+fn edit_tts_language(hwnd: HWND) {
+    let Some(lang_index) = list_selected(hwnd, ID_TTS_LANG_LIST) else { return; };
+    let Some((engine, tag, rate, pitch, baidu_key, baidu_secret, baidu_per, local_engine, dark)) =
+        with_state(hwnd, |st| {
+            let engine = st.values.tts_selected_engine.clone();
+            let tag = st.values.tts_languages.get(&engine)?.get(lang_index)?.clone();
+            let key = format!("{engine}:{tag}");
+            Some((
+                engine.clone(),
+                tag,
+                st.values.tts_rate.get(&key).copied().unwrap_or(1.0),
+                st.values.tts_pitch.get(&key).copied().unwrap_or(1.0),
+                st.values.tts_baidu_api_key.clone(),
+                st.values.tts_baidu_secret_key.clone(),
+                st.values.tts_baidu_per,
+                st.values.tts_local_engine.clone(),
+                st.dark,
+            ))
+        }).flatten()
+    else { return; };
+    let t = strings();
+    let title = format!("{} · {}", t.lbl_edit_language, tag);
+    let fields = vec![
+        (format!("{} (0.5–2.0)", t.lbl_rate), fmt_num(rate)),
+        (format!("{} (0.5–1.5)", t.lbl_pitch), fmt_num(pitch)),
+    ];
+    let preview_engine = engine.clone();
+    let preview_tag = tag.clone();
+    let action = Some((t.btn_preview.to_string(), Box::new(move |values: &[String]| {
+        let rate = values.first().and_then(|v| v.trim().parse::<f32>().ok())
+            .unwrap_or(1.0).clamp(0.5, 2.0);
+        let pitch = values.get(1).and_then(|v| v.trim().parse::<f32>().ok())
+            .unwrap_or(1.0).clamp(0.5, 1.5);
+        let request = PreviewRequest {
+            engine: preview_engine.clone(),
+            tag: preview_tag.clone(),
+            rate,
+            pitch,
+            baidu_api_key: baidu_key.clone(),
+            baidu_secret_key: baidu_secret.clone(),
+            baidu_per,
+            local_engine: local_engine.clone(),
+        };
+        trigger_preview(hwnd, request);
+    }) as Box<dyn FnMut(&[String])>));
+    let result = ui::form_dialog(hwnd, dark, &title, &fields, action, Some(t.btn_remove.to_string()), t.btn_save);
+    match result {
+        ui::FormDialogResult::Confirm(values) => {
+            let rate = values.first().and_then(|v| v.trim().parse::<f32>().ok())
+                .unwrap_or(1.0).clamp(0.5, 2.0);
+            let pitch = values.get(1).and_then(|v| v.trim().parse::<f32>().ok())
+                .unwrap_or(1.0).clamp(0.5, 1.5);
             with_state(hwnd, |st| {
-                let engine = st.values.tts_selected_engine.clone();
-                st.values.tts_languages.entry(engine).or_default().push(tag.clone());
-                st.selected_lang = Some(tag);
+                let key = format!("{engine}:{tag}");
+                st.values.tts_rate.insert(key.clone(), rate);
+                st.values.tts_pitch.insert(key, pitch);
             });
-            refresh_tts_langs(hwnd);
-            load_tts_fields(hwnd);
+            schedule_emit(hwnd);
         }
-        ID_TTS_LANG_REMOVE => {
-            let Some(lang_index) = list_selected(hwnd, ID_TTS_LANG_LIST) else { return; };
-            let (engine, tag) = with_state(hwnd, |st| {
-                let engine = st.values.tts_selected_engine.clone();
-                let tag = st.values.tts_languages.get(&engine).and_then(|l| l.get(lang_index).cloned());
-                (engine, tag)
-            }).unwrap_or((String::new(), None));
-            let Some(tag) = tag else { return; };
-            flush_tts(hwnd);
+        ui::FormDialogResult::Danger => {
             with_state(hwnd, |st| {
                 if let Some(list) = st.values.tts_languages.get_mut(&engine) {
                     list.retain(|t| *t != tag);
@@ -1471,8 +1451,89 @@ fn handle_tts_command(hwnd: HWND, id: u16) {
                 });
             });
             refresh_tts_langs(hwnd);
-            load_tts_fields(hwnd);
+            schedule_emit(hwnd);
         }
+        ui::FormDialogResult::Cancel => {}
+    }
+}
+
+fn normalize_enabled_engines(state: &mut State) {
+    let order = state.values.tts_engine_order.clone();
+    let enabled = &state.values.tts_enabled_engines;
+    state.values.tts_enabled_engines = order.into_iter()
+        .filter(|key| enabled.iter().any(|e| e == key))
+        .collect();
+}
+
+fn handle_tts_engine_selected(hwnd: HWND) {
+    let Some(index) = list_selected(hwnd, ID_TTS_ENGINE_LIST) else { return; };
+    let changed = with_state(hwnd, |st| {
+        let Some(key) = st.values.tts_engine_order.get(index).cloned() else { return None; };
+        if st.values.tts_selected_engine == key { return None; }
+        st.values.tts_selected_engine = normalize_engine_key(&key);
+        st.selected_lang = st.values.tts_languages.get(&key).and_then(|l| l.first().cloned());
+        Some(())
+    }).flatten().is_some();
+    if changed {
+        refresh_tts_langs(hwnd);
+        sync_tts_controls(hwnd);
+    }
+}
+
+fn toggle_tts_engine_at(hwnd: HWND, index: usize) -> bool {
+    let changed = with_state(hwnd, |st| {
+        let key = st.values.tts_engine_order.get(index)?.clone();
+        if st.values.tts_enabled_engines.iter().any(|e| *e == key) {
+            st.values.tts_enabled_engines.retain(|e| *e != key);
+        } else {
+            st.values.tts_enabled_engines.push(key);
+        }
+        normalize_enabled_engines(st);
+        Some(())
+    }).flatten().is_some();
+    if changed {
+        refresh_tts_engine_list(hwnd);
+        refresh_tts_langs(hwnd);
+        sync_tts_controls(hwnd);
+    }
+    changed
+}
+
+fn handle_tts_lang_selected(hwnd: HWND) {
+    let Some(index) = list_selected(hwnd, ID_TTS_LANG_LIST) else { return; };
+    let next = with_state(hwnd, |st| {
+        let engine = st.values.tts_selected_engine.clone();
+        st.values.tts_languages.get(&engine).and_then(|l| l.get(index).cloned())
+    }).flatten();
+    if next.is_none() { return; }
+    with_state(hwnd, |st| st.selected_lang = next);
+    sync_tts_controls(hwnd);
+}
+
+fn handle_tts_command(hwnd: HWND, id: u16) {
+    match id {
+        ID_TTS_ENGINE_UP | ID_TTS_ENGINE_DOWN => {
+            let Some(index) = list_selected(hwnd, ID_TTS_ENGINE_LIST) else { return; };
+            let target = if id == ID_TTS_ENGINE_UP { index.checked_sub(1) } else { Some(index + 1) };
+            let moved = with_state(hwnd, |st| {
+                let target = target.filter(|t| *t < st.values.tts_engine_order.len())?;
+                let key = st.values.tts_engine_order.get(index)?.clone();
+                st.values.tts_engine_order.swap(index, target);
+                normalize_enabled_engines(st);
+                Some((target, st.values.tts_selected_engine == key))
+            }).flatten();
+            if let Some((target, _)) = moved {
+                refresh_tts_engine_list(hwnd);
+                let list = control_hwnd(hwnd, ID_TTS_ENGINE_LIST);
+                UPDATING.store(true, Ordering::Relaxed);
+                unsafe { SendMessageW(list, LB_SETCURSEL, target, 0) };
+                UPDATING.store(false, Ordering::Relaxed);
+                refresh_tts_langs(hwnd);
+                sync_tts_controls(hwnd);
+            }
+        }
+        ID_TTS_LANG_ADD => add_tts_language(hwnd),
+        ID_TTS_LANG_EDIT => edit_tts_language(hwnd),
         _ => {}
     }
 }
@@ -1485,6 +1546,24 @@ fn online_name(engine: &OnlineEngineValue) -> String {
     if engine.name.trim().is_empty() { engine.id.clone() } else { engine.name.clone() }
 }
 
+fn addable_online_templates(values: &SettingsValues) -> Vec<OnlineEngineValue> {
+    values.online_templates.iter()
+        .filter(|t| !values.online_engines.iter().any(|e| e.id == t.id))
+        .cloned()
+        .collect()
+}
+
+fn sync_online_add_button(hwnd: HWND) {
+    let has = with_state(hwnd, |st| !addable_online_templates(&st.values).is_empty()).unwrap_or(false);
+    let h = control_hwnd(hwnd, ID_ONLINE_ADD);
+    if !h.is_null() {
+        unsafe {
+            EnableWindow(h, has as i32);
+            InvalidateRect(h, ptr::null(), 0);
+        }
+    }
+}
+
 fn refresh_online_list(hwnd: HWND) {
     let Some((labels, selected)) = with_state(hwnd, |st| {
         let labels: Vec<String> = st.values.online_engines.iter()
@@ -1493,6 +1572,7 @@ fn refresh_online_list(hwnd: HWND) {
         (labels, selected)
     }) else { return; };
     fill_list(control_hwnd(hwnd, ID_ONLINE_LIST), &labels, selected);
+    sync_online_add_button(hwnd);
 }
 
 fn load_online_fields(hwnd: HWND) {
@@ -1596,26 +1676,26 @@ fn handle_online_command(hwnd: HWND, id: u16) {
                 load_online_fields(hwnd);
             }
         }
-        ID_ONLINE_ADD_INDEX | ID_ONLINE_ADD_DEEPSEEK => {
+        ID_ONLINE_ADD => {
             flush_online(hwnd);
-            let wanted = if id == ID_ONLINE_ADD_INDEX { "index-translate" } else { "deepseek" };
-            let selected = with_state(hwnd, |st| {
-                let template = st.values.online_templates.iter()
-                    .find(|t| t.id == wanted || t.id.starts_with(wanted.split('-').next().unwrap_or(wanted)))
-                    .cloned()
-                    .or_else(|| st.values.online_templates.iter().find(|t| t.id == wanted).cloned());
-                let Some(template) = template else { return; };
-                if let Some(existing) = st.values.online_engines.iter().position(|e| e.id == template.id) {
-                    st.online_selected = Some(existing);
-                    return;
-                }
+            let Some((addable, dark)) = with_state(hwnd, |st| {
+                Some((addable_online_templates(&st.values), st.dark))
+            }).flatten() else { return; };
+            let t = strings();
+            if addable.is_empty() {
+                let _ = ui::message_dialog(hwnd, t.lbl_online_engines, t.lbl_no_addable_engine, dark, false);
+                return;
+            }
+            let labels: Vec<String> = addable.iter().map(online_name).collect();
+            let Some(index) = ui::list_dialog(hwnd, dark, t.lbl_add_engine, &labels, 0, t.btn_add) else { return; };
+            let Some(template) = addable.get(index).cloned() else { return; };
+            flush_online(hwnd);
+            with_state(hwnd, |st| {
                 st.values.online_engines.push(template);
                 st.online_selected = Some(st.values.online_engines.len() - 1);
             });
-            if selected.is_some() {
-                refresh_online_list(hwnd);
-                load_online_fields(hwnd);
-            }
+            refresh_online_list(hwnd);
+            load_online_fields(hwnd);
         }
         ID_ONLINE_REMOVE => {
             flush_online(hwnd);
@@ -1977,7 +2057,9 @@ fn handle_command(hwnd: HWND, id: u16) {
             }
         }
         ID_TOGGLE => {
-            toggle_selected_dict(hwnd);
+            if let Some(index) = selected(hwnd) {
+                toggle_dict_at(hwnd, index);
+            }
         }
         ID_UP | ID_DOWN => {
             let index = selected(hwnd);
@@ -1998,9 +2080,9 @@ fn handle_command(hwnd: HWND, id: u16) {
                 UPDATING.store(false, Ordering::Relaxed);
             }
         }
+        ID_TTS_ENGINE_CONFIGURE => configure_tts_engine(hwnd),
         ID_TTS_ENGINE_UP | ID_TTS_ENGINE_DOWN
-        | ID_TTS_LANG_ADD | ID_TTS_LANG_REMOVE => handle_tts_command(hwnd, id),
-        ID_TTS_PREVIEW => preview_tts(hwnd),
+        | ID_TTS_LANG_ADD | ID_TTS_LANG_EDIT => handle_tts_command(hwnd, id),
         ID_LANGUAGE_JAPANESE => {
             let callback = with_state(hwnd, |st| st.japanese.take()).flatten();
             if let Some(callback) = &callback {
@@ -2016,7 +2098,7 @@ fn handle_command(hwnd: HWND, id: u16) {
             with_state(hwnd, |st| st.ocr = callback);
         }
         ID_ONLINE_UP | ID_ONLINE_DOWN
-        | ID_ONLINE_ADD_INDEX | ID_ONLINE_ADD_DEEPSEEK | ID_ONLINE_REMOVE => handle_online_command(hwnd, id),
+        | ID_ONLINE_ADD | ID_ONLINE_REMOVE => handle_online_command(hwnd, id),
         ID_SAVE => {
             let values = collect_values(hwnd);
             with_state(hwnd, |s| s.values = values);
@@ -2049,30 +2131,11 @@ fn next_temp_id(state: &State) -> i64 {
 const TIMER_EMIT: usize = 1;
 const TIMER_HOVER: usize = 2;
 
-/// Mouse-driven LBN_SELCHANGE only (keyboard selection never toggles a switch).
-fn switch_click_on_row(hwnd: HWND, id: u16, row: usize) -> bool {
-    unsafe {
-        if (GetKeyState(0x01) as u16 & 0x8000) == 0 { return false; }
-        let h = control_hwnd(hwnd, id);
-        if h.is_null() { return false; }
-        let mut pt = POINT { x: 0, y: 0 };
-        GetCursorPos(&mut pt);
-        ScreenToClient(h, &mut pt);
-        let mut rc: RECT = std::mem::zeroed();
-        let ok = SendMessageW(h, 0x0198, row, &mut rc as *mut RECT as LPARAM) != -1; // LB_GETITEMRECT
-        if !ok { return false; }
-        let sr = unsafe { switch_rect(rc) };
-        pt.x >= sr.left - s(6) && pt.x <= sr.right + s(6) && pt.y >= rc.top && pt.y < rc.bottom
-    }
-}
-
-fn toggle_selected_dict(hwnd: HWND) -> bool {
-    let index = selected(hwnd);
+fn toggle_dict_at(hwnd: HWND, index: usize) -> bool {
     let changed = with_state(hwnd, |s| {
-        index.and_then(|index| s.rows.get_mut(index).map(|row| {
-            row.enabled = !row.enabled;
-            (row.id, row.enabled)
-        }))
+        let row = s.rows.get_mut(index)?;
+        row.enabled = !row.enabled;
+        Some((row.id, row.enabled))
     }).flatten();
     if let Some((row_id, enabled)) = changed {
         with_state(hwnd, |s| s.operations.push(DictionaryOp::SetEnabled(row_id, enabled)));
@@ -2083,14 +2146,13 @@ fn toggle_selected_dict(hwnd: HWND) -> bool {
     }
 }
 
-fn toggle_selected_online(hwnd: HWND) -> bool {
+fn toggle_online_at(hwnd: HWND, index: usize) -> bool {
     flush_online(hwnd);
     let changed = with_state(hwnd, |st| {
-        let i = st.online_selected?;
-        let engine = st.values.online_engines.get_mut(i)?;
+        let engine = st.values.online_engines.get_mut(index)?;
         engine.enabled = !engine.enabled;
         Some(())
-    }).is_some();
+    }).flatten().is_some();
     if changed {
         refresh_online_list(hwnd);
         load_online_fields(hwnd);
@@ -2271,7 +2333,7 @@ unsafe fn draw_dict_row(d: &DRAWITEMSTRUCT, p: &Palette) {
         name_rc.right -= s(64);
         gdi_text(d.hDC, &row.name, name_rc, p.text, font,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-        ui::draw_toggle(d.hDC, switch_rect(d.rcItem), row.enabled, p, hovered, false);
+        ui::draw_toggle(d.hDC, switch_rect(d.rcItem), row.enabled, p, false, false);
     }
 }
 
@@ -2296,18 +2358,18 @@ unsafe fn draw_tts_engine_row(d: &DRAWITEMSTRUCT, p: &Palette) {
         let mut title_rc = d.rcItem;
         title_rc.left += s(12);
         title_rc.right -= s(64);
-        title_rc.top += s(5);
-        title_rc.bottom = title_rc.top + s(20);
+        title_rc.top += s(4);
+        title_rc.bottom = title_rc.top + s(18);
         gdi_text(d.hDC, engine_title(&key), title_rc, p.text, font,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
         let mut meta_rc = d.rcItem;
         meta_rc.left += s(12);
         meta_rc.right -= s(64);
-        meta_rc.top += s(25);
+        meta_rc.top += s(21);
         gdi_text(d.hDC, &meta, meta_rc, p.muted, small,
             DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
         DeleteObject(small as HGDIOBJ);
-        ui::draw_toggle(d.hDC, switch_rect(d.rcItem), enabled, p, hovered, false);
+        ui::draw_toggle(d.hDC, switch_rect(d.rcItem), enabled, p, false, false);
     }
 }
 
@@ -2331,7 +2393,7 @@ unsafe fn draw_online_row(d: &DRAWITEMSTRUCT, p: &Palette) {
         name_rc.right -= s(64);
         gdi_text(d.hDC, &name, name_rc, if enabled { p.text } else { p.muted }, font,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-        ui::draw_toggle(d.hDC, switch_rect(d.rcItem), enabled, p, hovered, false);
+        ui::draw_toggle(d.hDC, switch_rect(d.rcItem), enabled, p, false, false);
     }
 }
 
@@ -2397,9 +2459,9 @@ unsafe fn draw_toggle(hdc: HDC, rc: RECT, checked: bool, p: &Palette, font: HFON
 }
 
 fn button_kind(id: u16) -> ButtonKind {
-    if matches!(id, ID_REMOVE | ID_TTS_LANG_REMOVE | ID_ONLINE_REMOVE) {
+    if matches!(id, ID_REMOVE | ID_ONLINE_REMOVE) {
         ButtonKind::Danger
-    } else if id == ID_IMPORT {
+    } else if matches!(id, ID_IMPORT | ID_TTS_LANG_ADD | ID_ONLINE_ADD) {
         ButtonKind::Primary
     } else {
         ButtonKind::Secondary
@@ -2555,9 +2617,9 @@ unsafe fn paint_shell(hwnd: HWND) {
                 card(204, 318, 912, 504);
             }
             PAGE_AUDIO => {
-                card(204, 100, 912, 174);
-                card(204, 182, 912, 398);
-                card(204, 406, 912, 584);
+                card(204, 100, 912, 180);
+                card(204, 190, 912, 400);
+                card(204, 410, 912, 584);
             }
             PAGE_NETWORK => card(204, 100, 912, 584),
             PAGE_ANKI => card(204, 100, 912, 554),
@@ -2646,9 +2708,9 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRES
                     let m = &mut *(lparam as *mut MEASUREITEMSTRUCT);
                     let h = match m.CtlID as u16 {
                         ID_LIST => Some(38),
-                        ID_TTS_ENGINE_LIST => Some(46),
+                        ID_TTS_ENGINE_LIST => Some(40),
                         ID_ONLINE_LIST => Some(40),
-                        ID_TTS_LANG_LIST => Some(34),
+                        ID_TTS_LANG_LIST => Some(30),
                         _ => None,
                     };
                     if let Some(h) = h {
@@ -2822,11 +2884,6 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRES
                     match id {
                         ID_TTS_ENGINE_LIST if code == LBN_SELCHANGE => {
                             handle_tts_engine_selected(hwnd);
-                            if let Some(row) = list_selected(hwnd, ID_TTS_ENGINE_LIST) {
-                                if switch_click_on_row(hwnd, ID_TTS_ENGINE_LIST, row) {
-                                    toggle_tts_engine(hwnd);
-                                }
-                            }
                             schedule_emit(hwnd);
                             return 0;
                         }
@@ -2834,22 +2891,16 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRES
                             handle_tts_lang_selected(hwnd);
                             return 0;
                         }
+                        ID_TTS_LANG_LIST if code == LBN_DBLCLK => {
+                            handle_tts_command(hwnd, ID_TTS_LANG_EDIT);
+                            return 0;
+                        }
                         ID_ONLINE_LIST if code == LBN_SELCHANGE => {
                             handle_online_selected(hwnd);
-                            if let Some(row) = list_selected(hwnd, ID_ONLINE_LIST) {
-                                if switch_click_on_row(hwnd, ID_ONLINE_LIST, row) {
-                                    toggle_selected_online(hwnd);
-                                }
-                            }
                             schedule_emit(hwnd);
                             return 0;
                         }
                         ID_LIST if code == LBN_SELCHANGE => {
-                            if let Some(row) = list_selected(hwnd, ID_LIST) {
-                                if switch_click_on_row(hwnd, ID_LIST, row) {
-                                    if toggle_selected_dict(hwnd) { schedule_emit(hwnd); }
-                                }
-                            }
                             return 0;
                         }
                         _ => {}
@@ -2872,8 +2923,8 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRES
                     let operation_button = matches!(id, ID_IMPORT | ID_REMOVE | ID_TOGGLE | ID_UP | ID_DOWN);
                     let should_emit = match code {
                         0x0300 => is_setting_edit_id(id), // EN_CHANGE
-                        0 => !matches!(id, ID_LANGUAGE_JAPANESE | ID_LANGUAGE_OCR | ID_TTS_PREVIEW
-                            | ID_DICT_DETAILS | ID_TTS_LANG_ADD_PICK | ID_ONLINE_MODEL_PICK)
+                        0 => !matches!(id, ID_LANGUAGE_JAPANESE | ID_LANGUAGE_OCR
+                            | ID_TTS_ENGINE_CONFIGURE | ID_DICT_DETAILS | ID_ONLINE_MODEL_PICK)
                             && !is_picker_id(id),
                         _ => false,
                     };
