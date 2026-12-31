@@ -457,7 +457,6 @@ pub fn show_settings(
         BringWindowToTop(hwnd);
         SetForegroundWindow(hwnd);
         SetFocus(hwnd);
-        SetTimer(hwnd, TIMER_HOVER, 40, None);
     }
     Ok(())
 }
@@ -744,6 +743,9 @@ fn create_controls(
             let new_style = (style & !(BS_TYPEMASK as u32)) | (BS_OWNERDRAW as u32);
             unsafe { SetWindowLongPtrW(h, GWL_STYLE, new_style as isize) };
         }
+        if class_name.eq_ignore_ascii_case("Button") || class_name.eq_ignore_ascii_case("ListBox") {
+            unsafe { SetWindowSubclass(h, Some(control_hover_subclass), HOVER_SUBCLASS_ID, c.id as usize); }
+        }
         if class_name.eq_ignore_ascii_case("Edit") {
             let style = unsafe { GetWindowLongPtrW(h, GWL_STYLE) } as u32;
             // Single-line inputs commit on Enter and drop focus, mirroring
@@ -981,6 +983,7 @@ fn apply_page(hwnd: HWND, index: u8) {
             .map(|c| (c.hwnd.0, c.page == 0 || c.page == page))
             .collect()
     }).unwrap_or_default();
+    set_hover_target(hwnd, None, None);
     for (h, visible) in snapshot {
         unsafe { ShowWindow(h, if visible { SW_SHOW } else { SW_HIDE }) };
     }
@@ -1865,9 +1868,14 @@ fn capture_hotkey(parent: HWND, _current: &str) -> Option<String> {
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         KillTimer(hwnd, TIMER_CAPTURE_CTRL_C);
-        DestroyWindow(hwnd);
         EnableWindow(parent, 1);
-        SetForegroundWindow(parent);
+        DestroyWindow(hwnd);
+        if !parent.is_null() && GetForegroundWindow() != parent {
+            SetForegroundWindow(parent);
+        }
+        if !parent.is_null() && GetFocus().is_null() {
+            SetFocus(parent);
+        }
     }
     state.result
 }
@@ -2129,7 +2137,6 @@ fn next_temp_id(state: &State) -> i64 {
 }
 
 const TIMER_EMIT: usize = 1;
-const TIMER_HOVER: usize = 2;
 
 fn toggle_dict_at(hwnd: HWND, index: usize) -> bool {
     let changed = with_state(hwnd, |s| {
@@ -2160,50 +2167,30 @@ fn toggle_online_at(hwnd: HWND, index: usize) -> bool {
     changed
 }
 
-fn poll_hover(hwnd: HWND) {
+fn invalidate_list_row(hwnd: HWND, id: u16, index: usize) {
     unsafe {
-        let mut pt = POINT { x: 0, y: 0 };
-        GetCursorPos(&mut pt);
-        let under = WindowFromPoint(pt);
-        let mut new_ctrl: Option<u16> = None;
-        let mut new_row: Option<(u16, usize)> = None;
-        if under == hwnd || IsChild(hwnd, under) != 0 {
-            let (ctrl, is_list) = with_state(hwnd, |st| {
-                st.controls.iter().find(|c| c.hwnd.0 == under)
-                    .map(|c| (c.id, matches!(c.id, ID_LIST | ID_TTS_ENGINE_LIST | ID_ONLINE_LIST | ID_TTS_LANG_LIST)))
-                    .unwrap_or((0, false))
-            }).unwrap_or((0, false));
-            if ctrl != 0 && !is_list {
-                if (GetWindowLongPtrW(under, GWL_STYLE) as u32 & WS_DISABLED) == 0 {
-                    let mut buf = [0u16; 16];
-                    let n = GetClassNameW(under, buf.as_mut_ptr(), buf.len() as i32);
-                    if String::from_utf16_lossy(&buf[..n.max(0) as usize]).eq_ignore_ascii_case("Button") {
-                        new_ctrl = Some(ctrl);
-                    }
-                }
-            } else if is_list {
-                let mut cp = pt;
-                ScreenToClient(under, &mut cp);
-                let mut cr: RECT = std::mem::zeroed();
-                GetClientRect(under, &mut cr);
-                if cp.x >= 0 && cp.y >= 0 && cp.x < cr.right && cp.y < cr.bottom {
-                    let lp = ((cp.y as u32 & 0xFFFF) << 16) | (cp.x as u32 & 0xFFFF);
-                    let r = SendMessageW(under, 0x01A9, 0, lp as isize); // LB_ITEMFROMPOINT
-                    let outside = ((r >> 16) & 0xFFFF) != 0;
-                    if !outside {
-                        let index = (r & 0xFFFF) as usize;
-                        let count = SendMessageW(under, 0x018B, 0, 0) as usize; // LB_GETCOUNT
-                        if index < count { new_row = Some((ctrl, index)); }
-                    }
-                }
-            }
+        let h = control_hwnd(hwnd, id);
+        if h.is_null() { return; }
+        let mut rc: RECT = std::mem::zeroed();
+        if SendMessageW(h, 0x0198, index, &mut rc as *mut RECT as LPARAM) != -1 {
+            InvalidateRect(h, &rc, 0);
+        } else {
+            InvalidateRect(h, ptr::null(), 0);
         }
-        let (old_ctrl, old_row, changed_ctrl, changed_row) = with_state(hwnd, |st| {
-            let oc = st.hover_control; let or = st.hover_list_row;
-            let cc = oc != new_ctrl; let cr = or != new_row;
-            st.hover_control = new_ctrl; st.hover_list_row = new_row;
-            (oc, or, cc, cr)
-        }).unwrap_or((None, None, false, false));
+    }
+}
+
+/// Update the hovered control/row from the mouse event that just happened
+/// (iced's update-on-event model) and invalidate only the old and new targets:
+/// individual buttons or the two affected row rectangles of a list.
+fn set_hover_target(hwnd: HWND, new_ctrl: Option<u16>, new_row: Option<(u16, usize)>) {
+    let (old_ctrl, old_row, changed_ctrl, changed_row) = with_state(hwnd, |st| {
+        let oc = st.hover_control; let or = st.hover_list_row;
+        let cc = oc != new_ctrl; let cr = or != new_row;
+        st.hover_control = new_ctrl; st.hover_list_row = new_row;
+        (oc, or, cc, cr)
+    }).unwrap_or((None, None, false, false));
+    unsafe {
         if changed_ctrl {
             for id in [old_ctrl, new_ctrl].into_iter().flatten() {
                 let h = control_hwnd(hwnd, id);
@@ -2211,11 +2198,71 @@ fn poll_hover(hwnd: HWND) {
             }
         }
         if changed_row {
-            for (id, _) in [old_row, new_row].into_iter().flatten() {
-                let h = control_hwnd(hwnd, id);
-                if !h.is_null() { InvalidateRect(h, ptr::null(), 0); }
+            for (id, index) in [old_row, new_row].into_iter().flatten() {
+                invalidate_list_row(hwnd, id, index);
             }
         }
+    }
+}
+
+const HOVER_SUBCLASS_ID: usize = 0x4856;
+
+fn is_list_row_control(id: u16) -> bool {
+    matches!(id, ID_LIST | ID_TTS_ENGINE_LIST | ID_ONLINE_LIST | ID_TTS_LANG_LIST)
+}
+
+/// Subclass installed on BUTTON and LISTBOX children. Hover is derived from
+/// the current mouse message coordinates and delivered synchronously, like
+/// iced consuming `CursorMoved` for the widget under the pointer.
+unsafe extern "system" fn control_hover_subclass(
+    hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM,
+    _id: usize, data: usize,
+) -> LRESULT {
+    unsafe {
+        let owner = GetParent(hwnd);
+        let control_id = data as u16;
+        match msg {
+            WM_MOUSEMOVE => {
+                let mut tme: TRACKMOUSEEVENT = std::mem::zeroed();
+                tme.cbSize = std::mem::size_of::<TRACKMOUSEEVENT>() as u32;
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = hwnd;
+                TrackMouseEvent(&mut tme);
+                if is_list_row_control(control_id) {
+                    let x = crate::loword_lparam(lparam) as i16 as i32;
+                    let y = crate::hiword_lparam(lparam) as i16 as i32;
+                    let mut cr: RECT = std::mem::zeroed();
+                    GetClientRect(hwnd, &mut cr);
+                    let mut row = None;
+                    if x >= 0 && y >= 0 && x < cr.right && y < cr.bottom {
+                        let lp = ((y as u32 & 0xFFFF) << 16) | (x as u32 & 0xFFFF);
+                        let r = SendMessageW(hwnd, 0x01A9, 0, lp as isize); // LB_ITEMFROMPOINT
+                        if ((r >> 16) & 0xFFFF) == 0 {
+                            let index = (r & 0xFFFF) as usize;
+                            let count = SendMessageW(hwnd, 0x018B, 0, 0) as usize; // LB_GETCOUNT
+                            if index < count { row = Some((control_id, index)); }
+                        }
+                    }
+                    set_hover_target(owner, None, row);
+                } else if (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_DISABLED) == 0 {
+                    set_hover_target(owner, Some(control_id), None);
+                } else {
+                    set_hover_target(owner, None, None);
+                }
+            }
+            WM_MOUSELEAVE => {
+                let (cur_ctrl, cur_row) = with_state(owner, |st| {
+                    (st.hover_control, st.hover_list_row)
+                }).unwrap_or((None, None));
+                if cur_ctrl == Some(control_id) {
+                    set_hover_target(owner, None, cur_row);
+                } else if cur_row.map(|(id, _)| id) == Some(control_id) {
+                    set_hover_target(owner, cur_ctrl, None);
+                }
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
     }
 }
 
@@ -2294,14 +2341,14 @@ fn sync_settings_theme(hwnd: HWND) {
     }
 }
 
-unsafe fn row_background(d: &DRAWITEMSTRUCT, p: &Palette, hovered: bool) -> bool {
+unsafe fn row_background(d: &DRAWITEMSTRUCT, p: &Palette, hovered: bool) -> COLORREF {
     unsafe {
         let selected = d.itemState & (ODS_SELECTED as u32) != 0;
         let bg = if selected { p.nav_selected } else if hovered { p.row_hover } else { p.input_bg };
         let brush = CreateSolidBrush(bg);
         FillRect(d.hDC, &d.rcItem, brush);
         DeleteObject(brush);
-        selected
+        bg
     }
 }
 
@@ -2323,7 +2370,7 @@ unsafe fn draw_dict_row(d: &DRAWITEMSTRUCT, p: &Palette) {
         let parent = GetParent(d.hwndItem);
         let Some(row) = with_state(parent, |s| s.rows.get(index).cloned()).flatten() else { return; };
         let hovered = with_state(parent, |s| s.hover_list_row == Some((ID_LIST, index))).unwrap_or(false);
-        row_background(d, p, hovered);
+        let bg = row_background(d, p, hovered);
         let font = {
             let f = SendMessageW(d.hwndItem, WM_GETFONT, 0, 0) as HFONT;
             if f.is_null() { GetStockObject(DEFAULT_GUI_FONT) as HFONT } else { f }
@@ -2333,7 +2380,7 @@ unsafe fn draw_dict_row(d: &DRAWITEMSTRUCT, p: &Palette) {
         name_rc.right -= s(64);
         gdi_text(d.hDC, &row.name, name_rc, p.text, font,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-        ui::draw_toggle(d.hDC, switch_rect(d.rcItem), row.enabled, p, false, false);
+        ui::draw_toggle(d.hDC, switch_rect(d.rcItem), row.enabled, p, bg, false);
     }
 }
 
@@ -2349,7 +2396,7 @@ unsafe fn draw_tts_engine_row(d: &DRAWITEMSTRUCT, p: &Palette) {
             Some((key, enabled, meta))
         }).flatten() else { return; };
         let hovered = with_state(parent, |s| s.hover_list_row == Some((ID_TTS_ENGINE_LIST, index))).unwrap_or(false);
-        row_background(d, p, hovered);
+        let bg = row_background(d, p, hovered);
         let font = {
             let f = SendMessageW(d.hwndItem, WM_GETFONT, 0, 0) as HFONT;
             if f.is_null() { GetStockObject(DEFAULT_GUI_FONT) as HFONT } else { f }
@@ -2369,7 +2416,7 @@ unsafe fn draw_tts_engine_row(d: &DRAWITEMSTRUCT, p: &Palette) {
         gdi_text(d.hDC, &meta, meta_rc, p.muted, small,
             DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
         DeleteObject(small as HGDIOBJ);
-        ui::draw_toggle(d.hDC, switch_rect(d.rcItem), enabled, p, false, false);
+        ui::draw_toggle(d.hDC, switch_rect(d.rcItem), enabled, p, bg, false);
     }
 }
 
@@ -2383,7 +2430,7 @@ unsafe fn draw_online_row(d: &DRAWITEMSTRUCT, p: &Palette) {
             Some((online_name(e), e.enabled))
         }).flatten() else { return; };
         let hovered = with_state(parent, |s| s.hover_list_row == Some((ID_ONLINE_LIST, index))).unwrap_or(false);
-        row_background(d, p, hovered);
+        let bg = row_background(d, p, hovered);
         let font = {
             let f = SendMessageW(d.hwndItem, WM_GETFONT, 0, 0) as HFONT;
             if f.is_null() { GetStockObject(DEFAULT_GUI_FONT) as HFONT } else { f }
@@ -2393,7 +2440,7 @@ unsafe fn draw_online_row(d: &DRAWITEMSTRUCT, p: &Palette) {
         name_rc.right -= s(64);
         gdi_text(d.hDC, &name, name_rc, if enabled { p.text } else { p.muted }, font,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-        ui::draw_toggle(d.hDC, switch_rect(d.rcItem), enabled, p, false, false);
+        ui::draw_toggle(d.hDC, switch_rect(d.rcItem), enabled, p, bg, false);
     }
 }
 
@@ -2454,7 +2501,8 @@ unsafe fn draw_toggle(hdc: HDC, rc: RECT, checked: bool, p: &Palette, font: HFON
             right: rc.right,
             bottom: rc.top + (rc.bottom - rc.top - th) / 2 + th,
         };
-        ui::draw_toggle(hdc, tr, checked, p, false, disabled);
+        let bg = if hovered && !disabled { p.row_hover } else { p.card_bg };
+        ui::draw_toggle(hdc, tr, checked, p, bg, disabled);
     }
 }
 
@@ -2720,10 +2768,6 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRES
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            WM_TIMER if wparam == TIMER_HOVER => {
-                poll_hover(hwnd);
-                0
-            }
             WM_TIMER if wparam == TIMER_EMIT => {
                 KillTimer(hwnd, TIMER_EMIT);
                 with_state(hwnd, |s| s.emit_pending = false);
@@ -2939,7 +2983,6 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRES
             }
             WM_CLOSE => {
                 KillTimer(hwnd, TIMER_EMIT);
-                KillTimer(hwnd, TIMER_HOVER);
                 let pending = with_state(hwnd, |s| {
                     let p = s.emit_pending;
                     s.emit_pending = false;

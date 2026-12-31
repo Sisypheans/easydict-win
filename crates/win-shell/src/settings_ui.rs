@@ -297,7 +297,7 @@ pub unsafe fn draw_chevron_right(hdc: HDC, rc: RECT, color: COLORREF) {
 /// stretch mode) to get smooth track and thumb edges without changing the
 /// rest of the renderer.
 pub unsafe fn draw_toggle(
-    hdc: HDC, tr: RECT, checked: bool, p: &Palette, hovered: bool, disabled: bool,
+    hdc: HDC, tr: RECT, checked: bool, p: &Palette, bg: COLORREF, disabled: bool,
 ) {
     unsafe {
         let th = (tr.bottom - tr.top).max(8);
@@ -317,10 +317,9 @@ pub unsafe fn draw_toggle(
         let ky = tr.top + pad;
         let knob = if disabled { p.muted } else { p.white };
         // The rounded track corner at (left, top) exposes the underlying row
-        // background; fill the offscreen bitmap with that colour so the
-        // downscaled edges blend into it instead of a hardcoded colour.
-        let bg = GetPixel(hdc, tr.left, tr.top);
-        let bg = if bg == CLR_INVALID { p.card_bg } else { bg };
+        // background; fill the offscreen bitmap with the explicit background
+        // colour passed by the caller (like iced's quad blending, without
+        // reading pixels back from a display DC).
         const SS: i32 = 4;
         let mem = CreateCompatibleDC(hdc);
         let bmp = CreateCompatibleBitmap(hdc, w * SS, h * SS);
@@ -749,10 +748,16 @@ pub(crate) unsafe fn show_modal_window(owner: HWND, hwnd: HWND, focus: HWND) {
 pub(crate) unsafe fn close_modal_window(owner: HWND, hwnd: HWND) {
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        // EnableWindow docs: the owner must be enabled before the modal window
+        // is destroyed, otherwise another window gets activated during
+        // DestroyWindow and re-activating the owner causes a visible flash.
+        if !owner.is_null() { EnableWindow(owner, 1); }
         DestroyWindow(hwnd);
-        if !owner.is_null() {
-            EnableWindow(owner, 1);
+        if !owner.is_null() && GetForegroundWindow() != owner {
             SetForegroundWindow(owner);
+        }
+        if !owner.is_null() && GetFocus().is_null() {
+            SetFocus(owner);
         }
     }
 }
