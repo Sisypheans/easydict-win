@@ -15,8 +15,8 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -91,7 +91,6 @@ const ID_ONLINE_MODEL: u16 = 533;
 const ID_ONLINE_TEMP: u16 = 534;
 const ID_ONLINE_MAX_TOKENS: u16 = 535;
 const ID_ONLINE_PROMPT: u16 = 536;
-const ID_ONLINE_MODEL_PICK: u16 = 537;
 // Language settings page.
 const ID_LANGUAGE_JAPANESE: u16 = 600;
 const ID_LANGUAGE_OCR: u16 = 601;
@@ -124,11 +123,17 @@ fn is_toggle_id(id: u16) -> bool {
 }
 
 fn is_picker_id(id: u16) -> bool {
-    matches!(id, ID_THEME | ID_ANKI_FONT | ID_ONLINE_MODEL_PICK)
+    matches!(id, ID_THEME | ID_ANKI_FONT | ID_ONLINE_MODEL)
 }
 
 fn is_setting_edit_id(id: u16) -> bool {
-    matches!(id, 200..=217 | 530..=536)
+    matches!(id,
+        ID_DBLCLICK | ID_ZOOM | ID_IDLE | ID_PROXY
+        | ID_ANKI_ENDPOINT | ID_ANKI_DECK | ID_ANKI_MODEL | ID_VOLUME | ID_ANKI_TAGS
+        | ID_QUICK_HOTKEY | ID_MAIN_HOTKEY | ID_OCR_HOTKEY
+        | ID_ONLINE_NAME | ID_ONLINE_API_BASE | ID_ONLINE_API_KEY
+        | ID_ONLINE_TEMP | ID_ONLINE_MAX_TOKENS | ID_ONLINE_PROMPT
+    )
 }
 
 fn is_field_frame_id(id: u16) -> bool {
@@ -139,6 +144,7 @@ const LB_ADDSTRING: u32 = 0x0180;
 const LB_RESETCONTENT: u32 = 0x0184;
 const LB_SETCURSEL: u32 = 0x0186;
 const LB_GETCURSEL: u32 = 0x0188;
+const LB_SETITEMHEIGHT: u32 = 0x01A0;
 const LBN_SELCHANGE: usize = 1;
 const LBN_DBLCLK: usize = 2;
 const CBN_SELCHANGE: usize = 1;
@@ -162,13 +168,20 @@ const LBS_NOTIFY_U: u32 = LBS_NOTIFY as u32;
 const LBS_HASSTRINGS_U: u32 = LBS_HASSTRINGS as u32;
 const ES_AUTOHSCROLL_U: u32 = ES_AUTOHSCROLL as u32;
 
-static DPI: OnceLock<u32> = OnceLock::new();
+/// Current DPI of the single non-modal settings window. Updated from the
+/// actual window DPI on creation and from `WM_DPICHANGED` when the window is
+/// moved to a monitor with a different scale factor.
+static DPI: AtomicU32 = AtomicU32::new(96);
 static UPDATING: AtomicBool = AtomicBool::new(false);
 static SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
 
-/// Scale a logical (96 DPI) coordinate to the settings window's DPI.
+fn current_dpi() -> u32 {
+    DPI.load(Ordering::Relaxed).max(48)
+}
+
+/// Scale a logical (96 DPI) coordinate to the settings window's current DPI.
 fn s(v: i32) -> i32 {
-    crate::dpi::scale_size((v, 0), *DPI.get().unwrap_or(&96)).0
+    crate::dpi::scale_size((v, 0), current_dpi()).0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -284,6 +297,10 @@ struct Control {
     hwnd: SharedHwnd,
     id: u16,
     page: u8,
+    /// Logical (96 DPI) box used to recompute the physical geometry on a
+    /// per-monitor DPI change without recreating the control.
+    logical: (i32, i32, i32, i32),
+    single_edit: bool,
     /// Full visual box of a single-line EDIT; the child window itself is
     /// shortened and vertically centred inside it so native edit text sits in
     /// the middle of the iced-style 30px field frame.
@@ -380,7 +397,8 @@ pub fn show_settings(
         }
         return Ok(());
     }
-    let _ = DPI.set(crate::dpi::for_window(parent));
+    let initial_dpi = if parent.is_null() { 96 } else { crate::dpi::for_window(parent) };
+    DPI.store(initial_dpi, Ordering::Relaxed);
     let instance = unsafe { GetModuleHandleW(ptr::null()) };
     register_class(instance)?;
     let title = wide(strings().settings_title);
@@ -397,6 +415,17 @@ pub fn show_settings(
         let err = unsafe { GetLastError() };
         tracing::warn!(err, class = CLASS, "CreateWindowExW(settings) failed");
         return Err(crate::Error::Win32("CreateWindowExW(settings) failed"));
+    }
+    // With a null owner the initial DPI is not known before the window exists.
+    let actual_dpi = crate::dpi::for_window(hwnd);
+    if actual_dpi != initial_dpi {
+        DPI.store(actual_dpi, Ordering::Relaxed);
+        unsafe {
+            SetWindowPos(
+                hwnd, ptr::null_mut(), 0, 0, s(940), s(660),
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
     }
     center(parent, hwnd);
     let dark = Theme::from_mode(&values.theme_mode).is_dark();
@@ -523,8 +552,10 @@ macro_rules! add {
         let text = wide($text);
         let cls = wide($class);
         let style_v: u32 = $style;
-        let cx = s($x - 20 + CONTENT_DX);
-        let cy = s($y - 48 + CONTENT_DY);
+        let lx = $x - 20 + CONTENT_DX;
+        let ly = $y - 48 + CONTENT_DY;
+        let cx = s(lx);
+        let cy = s(ly);
         let cw = s($w);
         let ch = s($h);
         let single_edit = ($class).eq_ignore_ascii_case("EDIT")
@@ -542,7 +573,10 @@ macro_rules! add {
         };
         if !h.is_null() {
             unsafe { SendMessageW(h, WM_SETFONT, $font as usize, 1) };
-            $out.push(Control { hwnd: SharedHwnd(h), id: $id, page: $page, frame });
+            $out.push(Control {
+                hwnd: SharedHwnd(h), id: $id, page: $page,
+                logical: (lx, ly, $w, $h), single_edit, frame,
+            });
         }
     }};
 }
@@ -569,6 +603,77 @@ fn create_ui_font() -> HFONT {
             CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32,
             (DEFAULT_PITCH | FF_DONTCARE) as u32, face.as_ptr(),
         )
+    }
+}
+
+/// Apply the new DPI to the non-modal settings window and every child control
+/// in place, following Microsoft's WM_DPICHANGED guidance: resize using the
+/// suggested rectangle, re-evaluate all DPI-dependent data/fonts, and never
+/// keep a stale DPI cached forever.
+unsafe fn apply_settings_dpi_change(hwnd: HWND, new_dpi: u32, suggested: &RECT) {
+    unsafe {
+        let new_dpi = if new_dpi == 0 { crate::dpi::for_window(hwnd) } else { new_dpi };
+        DPI.store(new_dpi.max(48), Ordering::Relaxed);
+        let w = (suggested.right - suggested.left).max(s(320));
+        let h = (suggested.bottom - suggested.top).max(s(240));
+        SetWindowPos(
+            hwnd, ptr::null_mut(),
+            suggested.left, suggested.top, w, h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+
+        let new_font = create_ui_font();
+        let old_font = with_state(hwnd, |st| {
+            let old_font = st.font;
+            if !new_font.is_null() { st.font = new_font; }
+            let font = st.font;
+            for c in &mut st.controls {
+                let ch = c.hwnd.0;
+                if ch.is_null() { continue; }
+                if !new_font.is_null() {
+                    SendMessageW(ch, WM_SETFONT, new_font as usize, 1);
+                }
+                let (lx, ly, lw, lh) = c.logical;
+                let cx = s(lx);
+                let cy = s(ly);
+                let cw = s(lw);
+                let ch_h = s(lh);
+                let (wy, wh, frame) = if c.single_edit {
+                    let text_h = single_line_edit_height(font);
+                    (cy + ((ch_h - text_h) / 2).max(0), text_h, Some((cx, cy, cx + cw, cy + ch_h)))
+                } else {
+                    (cy, ch_h, None)
+                };
+                SetWindowPos(
+                    ch, ptr::null_mut(), cx, wy, cw, wh,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                c.frame = frame;
+                if is_field_frame_id(c.id) {
+                    let r = s(5) * 2;
+                    let rgn = CreateRoundRectRgn(0, 0, cw + 1, wh + 1, r, r);
+                    if !rgn.is_null() { SetWindowRgn(ch, rgn, 1); }
+                }
+            }
+            old_font
+        }).unwrap_or(ptr::null_mut());
+        if !old_font.is_null() && old_font != new_font {
+            DeleteObject(old_font as HGDIOBJ);
+        }
+        // Ownerdraw fixed-height listboxes cache item height; keep it in sync
+        // with the new DPI so row text and switches do not clip.
+        for (id, logical_h) in [
+            (ID_LIST, 38i32),
+            (ID_TTS_ENGINE_LIST, 40),
+            (ID_ONLINE_LIST, 40),
+            (ID_TTS_LANG_LIST, 30),
+        ] {
+            let ch = with_state(hwnd, |st| control(st, id)).unwrap_or(ptr::null_mut());
+            if !ch.is_null() {
+                SendMessageW(ch, LB_SETITEMHEIGHT, 0, s(logical_h) as isize);
+            }
+        }
+        InvalidateRect(hwnd, ptr::null(), 0);
     }
 }
 
@@ -660,7 +765,7 @@ fn create_controls(
     // per-language tuning open in modal dialogs, matching Android's
     // TtsSettingsActivity (local voice picker / Baidu keys dialog / language
     // add dialog) without cramming secondary fields into the page.
-    check(&mut out, parent, instance, font, ID_AUTO_PRONOUNCE, t.chk_auto_pronounce, values.auto_pronounce, PAGE_AUDIO, 36, 68, 668, 24);
+    check(&mut out, parent, instance, font, ID_AUTO_PRONOUNCE, t.chk_auto_pronounce, values.auto_pronounce, PAGE_AUDIO, 36, 64, 668, 24);
     label(&mut out, parent, instance, font, t.lbl_volume, PAGE_AUDIO, 36, 100, 84, 24);
     add!(out, parent, instance, font, "EDIT", &values.volume_percent.to_string(), edit_style, ID_VOLUME, PAGE_AUDIO, 132, 96, 72, 30);
 
@@ -692,8 +797,8 @@ fn create_controls(
     label(&mut out, parent, instance, font, t.lbl_online_api_key, PAGE_NETWORK, 328, 220, 200, 20);
     add!(out, parent, instance, font, "EDIT", "", edit_style, ID_ONLINE_API_KEY, PAGE_NETWORK, 328, 242, 376, 30);
     label(&mut out, parent, instance, font, t.lbl_online_model, PAGE_NETWORK, 328, 280, 200, 20);
-    add!(out, parent, instance, font, "EDIT", "", edit_style, ID_ONLINE_MODEL, PAGE_NETWORK, 328, 302, 340, 30);
-    picker(&mut out, parent, instance, font, ID_ONLINE_MODEL_PICK, PAGE_NETWORK, 672, 302, 32, 30);
+    // Reuse the same full-width custom picker widget as the Theme selector.
+    picker(&mut out, parent, instance, font, ID_ONLINE_MODEL, PAGE_NETWORK, 328, 302, 376, 30);
     label(&mut out, parent, instance, font, t.lbl_online_temp, PAGE_NETWORK, 328, 340, 100, 20);
     add!(out, parent, instance, font, "EDIT", "0.3", edit_style, ID_ONLINE_TEMP, PAGE_NETWORK, 328, 362, 80, 30);
     label(&mut out, parent, instance, font, t.lbl_online_max_tokens, PAGE_NETWORK, 440, 340, 140, 20);
@@ -900,10 +1005,8 @@ fn init_pickers(hwnd: HWND) {
 
 fn set_picker(hwnd: HWND, id: u16, items: Vec<String>, selected: usize) {
     let sel = if items.is_empty() { 0 } else { selected.min(items.len() - 1) };
-    let label = if id == ID_ONLINE_MODEL_PICK {
+    let label = if items.is_empty() {
         String::new()
-    } else if items.is_empty() {
-        strings().tts_lang_none.to_string()
     } else {
         items.get(sel).cloned().unwrap_or_default()
     };
@@ -954,22 +1057,24 @@ fn picker_apply_result(hwnd: HWND, id: u16, index: usize) {
         ID_THEME | ID_ANKI_FONT => {
             schedule_emit(hwnd);
         }
-        ID_ONLINE_MODEL_PICK => {
-            let chosen = with_state(hwnd, |st| st.choices.get(&id).and_then(|c| c.items.get(c.selected).cloned())).flatten();
-            if let Some(model) = chosen {
-                set_text(hwnd, ID_ONLINE_MODEL, &model);
-                flush_online(hwnd);
-                schedule_emit(hwnd);
-            }
+        ID_ONLINE_MODEL => {
+            flush_online(hwnd);
+            schedule_emit(hwnd);
         }
         _ => {}
     }
 }
 fn check(out: &mut Vec<Control>, parent: HWND, instance: HINSTANCE, font: HGDIOBJ,
          id: u16, text: &str, _checked: bool, page: u8, x: i32, y: i32, w: i32, h: i32) {
-    // Create directly as BS_OWNERDRAW; the checked value is stored in State
-    // rather than in the native button (see `toggles`).
-    add!(out, parent, instance, font, "BUTTON", text, WS_CHILD | WS_VISIBLE | (BS_OWNERDRAW as u32), id, page, x, y, w, h);
+    // A standalone boolean row is a plain label plus a narrow owner-drawn
+    // switch button, like mainstream settings pages: text aligns with all other
+    // labels and only the switch itself is clickable (no full-row hit target
+    // and no row hover highlight).
+    let sw = 48;
+    let gap = 8;
+    label(out, parent, instance, font, text, page, x, y, (w - sw - gap).max(1), h);
+    add!(out, parent, instance, font, "BUTTON", "", WS_CHILD | WS_VISIBLE | (BS_OWNERDRAW as u32),
+        id, page, x + w - sw, y, sw, h);
 }
 
 /// ShowWindow can synchronously dispatch WM_COMMAND / WM_NOTIFY back into
@@ -983,6 +1088,7 @@ fn apply_page(hwnd: HWND, index: u8) {
             .map(|c| (c.hwnd.0, c.page == 0 || c.page == page))
             .collect()
     }).unwrap_or_default();
+    ui::close_active_picker();
     set_hover_target(hwnd, None, None);
     for (h, visible) in snapshot {
         unsafe { ShowWindow(h, if visible { SW_SHOW } else { SW_HIDE }) };
@@ -1582,11 +1688,11 @@ fn load_online_fields(hwnd: HWND) {
     let Some(engine) = with_state(hwnd, |st| {
         st.online_selected.and_then(|i| st.values.online_engines.get(i).cloned())
     }).flatten() else {
-        for id in [ID_ONLINE_NAME, ID_ONLINE_API_BASE, ID_ONLINE_API_KEY, ID_ONLINE_MODEL, ID_ONLINE_TEMP, ID_ONLINE_MAX_TOKENS, ID_ONLINE_PROMPT] {
+        for id in [ID_ONLINE_NAME, ID_ONLINE_API_BASE, ID_ONLINE_API_KEY, ID_ONLINE_TEMP, ID_ONLINE_MAX_TOKENS, ID_ONLINE_PROMPT] {
             set_text(hwnd, id, "");
         }
-        set_picker(hwnd, ID_ONLINE_MODEL_PICK, Vec::new(), 0);
-        for id in [ID_ONLINE_NAME, ID_ONLINE_API_BASE, ID_ONLINE_API_KEY, ID_ONLINE_MODEL, ID_ONLINE_MODEL_PICK, ID_ONLINE_TEMP, ID_ONLINE_MAX_TOKENS, ID_ONLINE_PROMPT] {
+        set_picker(hwnd, ID_ONLINE_MODEL, Vec::new(), 0);
+        for id in [ID_ONLINE_NAME, ID_ONLINE_API_BASE, ID_ONLINE_API_KEY, ID_ONLINE_MODEL, ID_ONLINE_TEMP, ID_ONLINE_MAX_TOKENS, ID_ONLINE_PROMPT] {
             unsafe { EnableWindow(control_hwnd(hwnd, id), 0) };
         }
         unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
@@ -1597,17 +1703,18 @@ fn load_online_fields(hwnd: HWND) {
     set_text(hwnd, ID_ONLINE_API_KEY, &engine.api_key);
     set_text(hwnd, ID_ONLINE_TEMP, &format!("{}", engine.temperature));
     set_text(hwnd, ID_ONLINE_MAX_TOKENS, &engine.max_tokens.to_string());
-    set_text(hwnd, ID_ONLINE_MODEL, &engine.model);
     let prompt = wide(&engine.prompt.replace('\n', "\r\n"));
     let prompt_hwnd = control_hwnd(hwnd, ID_ONLINE_PROMPT);
     unsafe { SetWindowTextW(prompt_hwnd, prompt.as_ptr()) };
-    let selected = engine.models.iter().position(|m| *m == engine.model).unwrap_or(0);
-    let has_models = !engine.models.is_empty();
-    set_picker(hwnd, ID_ONLINE_MODEL_PICK, engine.models.clone(), selected);
+    let mut models = engine.models.clone();
+    if !engine.model.trim().is_empty() && !models.iter().any(|m| m == &engine.model) {
+        models.insert(0, engine.model.clone());
+    }
+    let selected = models.iter().position(|m| *m == engine.model).unwrap_or(0);
+    set_picker(hwnd, ID_ONLINE_MODEL, models, selected);
     for id in [ID_ONLINE_NAME, ID_ONLINE_API_BASE, ID_ONLINE_API_KEY, ID_ONLINE_MODEL, ID_ONLINE_TEMP, ID_ONLINE_MAX_TOKENS, ID_ONLINE_PROMPT] {
         unsafe { EnableWindow(control_hwnd(hwnd, id), 1) };
     }
-    unsafe { EnableWindow(control_hwnd(hwnd, ID_ONLINE_MODEL_PICK), has_models as i32); }
     unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
 }
 
@@ -1616,7 +1723,10 @@ fn flush_online(hwnd: HWND) {
     let name = text_of(hwnd, ID_ONLINE_NAME);
     let api_base = text_of(hwnd, ID_ONLINE_API_BASE);
     let api_key = text_of(hwnd, ID_ONLINE_API_KEY);
-    let model = text_of(hwnd, ID_ONLINE_MODEL).trim().to_string();
+    let model = with_state(hwnd, |st| {
+        st.choices.get(&ID_ONLINE_MODEL)
+            .and_then(|c| c.items.get(c.selected).cloned())
+    }).flatten().unwrap_or_default().trim().to_string();
     let temp_text = text_of(hwnd, ID_ONLINE_TEMP);
     let max_text = text_of(hwnd, ID_ONLINE_MAX_TOKENS);
     let prompt = text_of(hwnd, ID_ONLINE_PROMPT);
@@ -1795,65 +1905,38 @@ struct CaptureState {
     /// First Ctrl+C seen; waiting for a second one within the double-click
     /// window before settling on a single Ctrl+C binding.
     pending_ctrl_c: bool,
+    dark: bool,
 }
 
 const TIMER_CAPTURE_CTRL_C: usize = 1;
 
 const HOTKEY_CAPTURE_CLASS: &str = "EasyDictWinHotkeyCapture";
+static HOTKEY_CAPTURE_REGISTERED: AtomicBool = AtomicBool::new(false);
 
 fn capture_hotkey(parent: HWND, _current: &str) -> Option<String> {
+    let dpi = crate::dpi::for_window(parent);
     let instance = unsafe { GetModuleHandleW(ptr::null()) };
-    let class = wide(HOTKEY_CAPTURE_CLASS);
-    let wc = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        style: 0,
-        lpfnWndProc: Some(hotkey_capture_wndproc),
-        cbClsExtra: 0, cbWndExtra: 0, hInstance: instance,
-        hIcon: crate::icon::app_icon(),
-        hCursor: unsafe { LoadCursorW(ptr::null_mut(), IDC_ARROW) },
-        hbrBackground: (COLOR_BTNFACE as usize + 1) as HBRUSH,
-        lpszMenuName: ptr::null(),
-        lpszClassName: class.as_ptr(),
-        hIconSm: crate::icon::app_icon(),
-    };
     unsafe {
-        if RegisterClassExW(&wc) == 0 && GetLastError() != 1410 { return None; }
+        ui::register_modal_class(
+            instance, HOTKEY_CAPTURE_CLASS, Some(hotkey_capture_wndproc),
+            &HOTKEY_CAPTURE_REGISTERED,
+        );
     }
-    let title = wide(strings().hotkey_capture_title);
-    let class_u = wide(HOTKEY_CAPTURE_CLASS);
+    let w = crate::dpi::scale_size((920, 420), dpi).0;
+    let h = crate::dpi::scale_size((920, 130), dpi).1;
     let hwnd = unsafe {
-        CreateWindowExW(
-            WS_EX_TOPMOST,
-            class_u.as_ptr(),
-            title.as_ptr(),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-            CW_USEDEFAULT, CW_USEDEFAULT, s(420), s(130),
-            parent, ptr::null_mut(), instance, ptr::null(),
-        )
+        ui::create_modal_window(parent, HOTKEY_CAPTURE_CLASS, strings().hotkey_capture_title, w, h)
     };
     if hwnd.is_null() { return None; }
-    center(parent, hwnd);
-    let font = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
-    let hint = wide(strings().hotkey_capture_hint);
-    let static_class = wide("STATIC");
-    let label = unsafe {
-        CreateWindowExW(
-            0, static_class.as_ptr(), hint.as_ptr(),
-            WS_CHILD | WS_VISIBLE | 0x0001, // SS_CENTER
-            s(12), s(24), s(380), s(40),
-            hwnd, ptr::null_mut(), instance, ptr::null(),
-        )
+    let mut state = CaptureState {
+        result: None,
+        done: false,
+        pending_ctrl_c: false,
+        dark: crate::settings_dark(),
     };
-    if !label.is_null() {
-        unsafe { SendMessageW(label, WM_SETFONT, font as usize, 1) };
-    }
-    let mut state = CaptureState { result: None, done: false, pending_ctrl_c: false };
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut state as *mut _ as isize);
-        EnableWindow(parent, 0);
-        ShowWindow(hwnd, SW_SHOW);
-        SetForegroundWindow(hwnd);
-        SetFocus(hwnd);
+        ui::show_modal_window(parent, hwnd, ptr::null_mut());
     }
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     loop {
@@ -1866,16 +1949,8 @@ fn capture_hotkey(parent: HWND, _current: &str) -> Option<String> {
         if state.done { break; }
     }
     unsafe {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         KillTimer(hwnd, TIMER_CAPTURE_CTRL_C);
-        EnableWindow(parent, 1);
-        DestroyWindow(hwnd);
-        if !parent.is_null() && GetForegroundWindow() != parent {
-            SetForegroundWindow(parent);
-        }
-        if !parent.is_null() && GetFocus().is_null() {
-            SetFocus(parent);
-        }
+        ui::close_modal_window(parent, hwnd);
     }
     state.result
 }
@@ -1885,6 +1960,40 @@ unsafe extern "system" fn hotkey_capture_wndproc(
 ) -> LRESULT {
     unsafe {
         match msg {
+            WM_ERASEBKGND => return 1,
+            WM_PAINT => {
+                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CaptureState;
+                if p.is_null() { return DefWindowProcW(hwnd, msg, wparam, lparam); }
+                let dark = (*p).dark;
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                if !hdc.is_null() {
+                    let mut rc: RECT = std::mem::zeroed();
+                    GetClientRect(hwnd, &mut rc);
+                    let pal = Palette::new(dark);
+                    let bg = CreateSolidBrush(pal.window_bg);
+                    if !bg.is_null() {
+                        FillRect(hdc, &rc, bg);
+                        DeleteObject(bg);
+                    }
+                    let dpi = crate::dpi::for_window(hwnd);
+                    let font = ui::create_font(crate::dpi::scale_size((920, 13), dpi).0, 400);
+                    let pad_x = crate::dpi::scale_size((920, 24), dpi).0;
+                    let pad_y = crate::dpi::scale_size((920, 12), dpi).1;
+                    let mut tr = RECT {
+                        left: pad_x, top: pad_y,
+                        right: (rc.right - pad_x).max(pad_x + 1),
+                        bottom: (rc.bottom - pad_y).max(pad_y + 1),
+                    };
+                    ui::draw_text(
+                        hdc, strings().hotkey_capture_hint, tr, pal.text, font,
+                        DT_CENTER | DT_VCENTER | DT_WORDBREAK | DT_NOPREFIX,
+                    );
+                    if !font.is_null() { DeleteObject(font as HGDIOBJ); }
+                }
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CaptureState;
                 if p.is_null() { return 0; }
@@ -2244,6 +2353,9 @@ unsafe extern "system" fn control_hover_subclass(
                         }
                     }
                     set_hover_target(owner, None, row);
+                } else if is_toggle_id(control_id) {
+                    // No hover state or highlight for standalone boolean rows.
+                    set_hover_target(owner, None, None);
                 } else if (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_DISABLED) == 0 {
                     set_hover_target(owner, Some(control_id), None);
                 } else {
@@ -2479,20 +2591,19 @@ unsafe fn draw_tts_lang_row(d: &DRAWITEMSTRUCT, p: &Palette) {
     }
 }
 
-unsafe fn draw_toggle(hdc: HDC, rc: RECT, checked: bool, p: &Palette, font: HFONT, text: &str, disabled: bool, hovered: bool) {
+unsafe fn draw_toggle(hdc: HDC, rc: RECT, checked: bool, p: &Palette, font: HFONT, text: &str, disabled: bool, _hovered: bool) {
     unsafe {
-        // Hover only highlights the row background; the toggler itself keeps
-        // the same track/thumb colors so rapidly moving the cursor cannot make
-        // the switch flicker.
+        // Boolean rows never draw a full-row hover background; only the
+        // toggler geometry changes on click, matching mainstream settings rows
+        // (and avoiding flicker when the pointer crosses the row quickly).
         let base = CreateSolidBrush(p.card_bg);
         FillRect(hdc, &rc, base);
         DeleteObject(base as HGDIOBJ);
-        if hovered && !disabled {
-            gdi_round_rect(hdc, rc.left, rc.top, rc.right, rc.bottom, s(6), Some(p.row_hover), None);
+        if !text.is_empty() {
+            let label_rc = RECT { left: rc.left + s(4), top: rc.top, right: rc.right - s(54), bottom: rc.bottom };
+            let color = if disabled { p.muted } else { p.text };
+            gdi_text(hdc, text, label_rc, color, font, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
         }
-        let label_rc = RECT { left: rc.left + s(4), top: rc.top, right: rc.right - s(54), bottom: rc.bottom };
-        let color = if disabled { p.muted } else { p.text };
-        gdi_text(hdc, text, label_rc, color, font, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
         let tw = s(40);
         let th = s(22);
         let tr = RECT {
@@ -2501,8 +2612,7 @@ unsafe fn draw_toggle(hdc: HDC, rc: RECT, checked: bool, p: &Palette, font: HFON
             right: rc.right,
             bottom: rc.top + (rc.bottom - rc.top - th) / 2 + th,
         };
-        let bg = if hovered && !disabled { p.row_hover } else { p.card_bg };
-        ui::draw_toggle(hdc, tr, checked, p, bg, disabled);
+        ui::draw_toggle(hdc, tr, checked, p, p.card_bg, disabled);
     }
 }
 
@@ -2557,7 +2667,7 @@ unsafe fn draw_owner_button(d: &DRAWITEMSTRUCT, p: &Palette) -> bool {
         let disabled = d.itemState & (ODS_DISABLED as u32) != 0;
         if is_toggle_id(id) {
             let is_checked = with_state(parent, |s| s.toggles.get(&id).copied()).flatten().unwrap_or(false);
-            draw_toggle(d.hDC, d.rcItem, is_checked, p, font, &text, disabled, hovered);
+            draw_toggle(d.hDC, d.rcItem, is_checked, p, font, &text, disabled, false);
             return true;
         }
         if is_picker_id(id) {
@@ -2599,17 +2709,143 @@ unsafe fn draw_owner_button(d: &DRAWITEMSTRUCT, p: &Palette) -> bool {
     }
 }
 
+struct ShellCache {
+    dc: usize,
+    bmp: usize,
+    old_bmp: usize,
+    w: i32,
+    h: i32,
+    dpi: u32,
+    brand: usize,
+    title: usize,
+}
+
+static SHELL_CACHE: OnceLock<Mutex<Option<ShellCache>>> = OnceLock::new();
+
+/// Reusable full-window back buffer + cached brand/title fonts for the settings
+/// shell, rebuilt only when the client size or DPI changes. Partially invalid
+/// repaints draw into this persistent buffer clipped to the dirty rectangle, so
+/// previous pixels outside that rectangle stay valid.
+unsafe fn shell_cache(hdc: HDC, w: i32, h: i32, dpi: u32) -> Option<(HDC, HFONT, HFONT, bool)> {
+    let slot = SHELL_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let stale = !matches!(guard.as_ref(), Some(c) if c.w == w && c.h == h && c.dpi == dpi);
+    if stale {
+        if let Some(old) = guard.take() {
+            unsafe {
+                let dc = old.dc as HDC;
+                if !dc.is_null() {
+                    if old.old_bmp != 0 { SelectObject(dc, old.old_bmp as HGDIOBJ); }
+                    DeleteDC(dc);
+                }
+                if old.bmp != 0 { DeleteObject(old.bmp as HGDIOBJ); }
+                if old.brand != 0 { DeleteObject(old.brand as HGDIOBJ); }
+                if old.title != 0 { DeleteObject(old.title as HGDIOBJ); }
+            }
+        }
+        unsafe {
+            let dc = CreateCompatibleDC(hdc);
+            if dc.is_null() { return None; }
+            let bmp = CreateCompatibleBitmap(hdc, w.max(1), h.max(1));
+            if bmp.is_null() { DeleteDC(dc); return None; }
+            let old_bmp = SelectObject(dc, bmp);
+            let face = wide("Segoe UI");
+            let brand_px = crate::dpi::scale_size((920, 20), dpi).1;
+            let title_px = crate::dpi::scale_size((920, 22), dpi).1;
+            let brand = CreateFontW(
+                -brand_px, 0, 0, 0, FW_SEMIBOLD as i32, 0, 0, 0,
+                DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32,
+                CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32,
+                (DEFAULT_PITCH | FF_DONTCARE) as u32, face.as_ptr(),
+            );
+            let title = CreateFontW(
+                -title_px, 0, 0, 0, FW_SEMIBOLD as i32, 0, 0, 0,
+                DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32,
+                CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32,
+                (DEFAULT_PITCH | FF_DONTCARE) as u32, face.as_ptr(),
+            );
+            *guard = Some(ShellCache {
+                dc: dc as usize, bmp: bmp as usize, old_bmp: old_bmp as usize,
+                w, h, dpi, brand: brand as usize, title: title as usize,
+            });
+        }
+    }
+    guard.as_ref().map(|c| (c.dc as HDC, c.brand as HFONT, c.title as HFONT, stale))
+}
+
+fn invalidate_nav_items(hwnd: HWND, old: Option<u8>, new: Option<u8>) {
+    let mut union: Option<RECT> = None;
+    for idx in [old, new].into_iter().flatten() {
+        let top = s(NAV_TOP + idx as i32 * NAV_PITCH);
+        let r = RECT {
+            left: 0, top: top - 2,
+            right: s(SIDEBAR_W),
+            bottom: top + s(NAV_H) + 2,
+        };
+        union = Some(if let Some(u) = union {
+            RECT { left: u.left.min(r.left), top: u.top.min(r.top), right: u.right.max(r.right), bottom: u.bottom.max(r.bottom) }
+        } else { r });
+    }
+    if let Some(r) = union { unsafe { InvalidateRect(hwnd, &r, 0); } }
+}
+
+fn invalidate_field_frame(hwnd: HWND, id: u16) {
+    if !is_field_frame_id(id) { return; }
+    let (ch, frame) = with_state(hwnd, |st| {
+        st.controls.iter().find(|c| c.id == id).map(|c| (c.hwnd.0, c.frame))
+    }).flatten().unwrap_or((ptr::null_mut(), None));
+    if ch.is_null() || unsafe { IsWindowVisible(ch) } == 0 { return; }
+    let rc = if let Some((l, t, r, b)) = frame {
+        RECT { left: l, top: t, right: r, bottom: b }
+    } else {
+        let mut origin = POINT { x: 0, y: 0 };
+        let mut wr: RECT = unsafe { std::mem::zeroed() };
+        unsafe {
+            GetWindowRect(ch, &mut wr);
+            ClientToScreen(hwnd, &mut origin);
+        }
+        RECT {
+            left: wr.left - origin.x, top: wr.top - origin.y,
+            right: wr.right - origin.x, bottom: wr.bottom - origin.y,
+        }
+    };
+    let margin = s(1).max(1) + 2;
+    let outer = RECT {
+        left: rc.left - margin, top: rc.top - margin,
+        right: rc.right + margin, bottom: rc.bottom + margin,
+    };
+    unsafe { InvalidateRect(hwnd, &outer, 0); }
+}
+
 unsafe fn paint_shell(hwnd: HWND) {
     unsafe {
         let mut ps: PAINTSTRUCT = std::mem::zeroed();
         let hdc = BeginPaint(hwnd, &mut ps);
+        if hdc.is_null() { return; }
         let mut client: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut client);
         let w = client.right;
         let h = client.bottom;
-        let mem = CreateCompatibleDC(hdc);
-        let bmp = CreateCompatibleBitmap(hdc, w, h);
-        let old_bmp = SelectObject(mem, bmp);
+        if w <= 0 || h <= 0 {
+            EndPaint(hwnd, &ps);
+            return;
+        }
+        let dpi = current_dpi();
+        let Some((mem, brand_font, title_font, fresh)) = shell_cache(hdc, w, h, dpi) else {
+            EndPaint(hwnd, &ps);
+            return;
+        };
+        // A freshly allocated back buffer starts black; force a full paint so
+        // no unpainted area is ever copied to the window.
+        let dirty = if fresh { client } else { ps.rcPaint };
+        let dirty_w = (dirty.right - dirty.left).max(0);
+        let dirty_h = (dirty.bottom - dirty.top).max(0);
+        if dirty_w <= 0 || dirty_h <= 0 {
+            EndPaint(hwnd, &ps);
+            return;
+        }
+        let saved_dc = SaveDC(mem);
+        IntersectClipRect(mem, dirty.left, dirty.top, dirty.right, dirty.bottom);
         let (dark, active, hover, font) = with_state(hwnd, |s| (s.dark, s.active_page, s.hover_nav, s.font))
             .unwrap_or((false, 0, None, ptr::null_mut()));
         let p = Palette::new(dark);
@@ -2622,12 +2858,8 @@ unsafe fn paint_shell(hwnd: HWND) {
         FillRect(mem, &side, sb);
         DeleteObject(sb);
         // Sidebar brand.
-        let brand_font = CreateFontW(-s(20), 0, 0, 0, FW_SEMIBOLD as i32, 0, 0, 0,
-            DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32,
-            CLEARTYPE_QUALITY as u32, (DEFAULT_PITCH | FF_DONTCARE) as u32, wide("Segoe UI").as_ptr());
         let brand_rc = RECT { left: s(22), top: s(22), right: s(SIDEBAR_W - 12), bottom: s(54) };
         gdi_text(mem, strings().settings_title, brand_rc, p.text, brand_font, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        DeleteObject(brand_font);
         // Navigation items.
         for i in 0..PAGE_ORDER.len() {
             let top = s(NAV_TOP + i as i32 * NAV_PITCH);
@@ -2644,12 +2876,8 @@ unsafe fn paint_shell(hwnd: HWND) {
             gdi_text(mem, page_title(i as u8), text_rc, color, font, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
         // Header.
-        let title_font = CreateFontW(-s(22), 0, 0, 0, FW_SEMIBOLD as i32, 0, 0, 0,
-            DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32,
-            CLEARTYPE_QUALITY as u32, (DEFAULT_PITCH | FF_DONTCARE) as u32, wide("Segoe UI").as_ptr());
         let title_rc = RECT { left: s(208), top: s(20), right: s(910), bottom: s(52) };
         gdi_text(mem, page_title(active), title_rc, p.text, title_font, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        DeleteObject(title_font);
         let sub_rc = RECT { left: s(209), top: s(52), right: s(910), bottom: s(72) };
         gdi_text(mem, page_subtitle(), sub_rc, p.muted, font, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         // Card containers for each page (rounded iced-style containers).
@@ -2703,17 +2931,15 @@ unsafe fn paint_shell(hwnd: HWND) {
                 right: rc.right + pad,
                 bottom: rc.bottom + pad,
             };
-            ui::draw_field_frame(mem, outer, s(5) + pad, fill, border, pad);
+            ui::draw_field_frame(mem, outer, s(5) + pad, fill, border, pad, p.card_bg);
         }
         // Subtle divider between sidebar and content.
         let div = CreateSolidBrush(p.divider);
         let dr = RECT { left: s(SIDEBAR_W - 1), top: 0, right: s(SIDEBAR_W), bottom: h };
         FillRect(mem, &dr, div);
         DeleteObject(div);
-        BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, old_bmp);
-        DeleteObject(bmp);
-        DeleteDC(mem);
+        if saved_dc != 0 { RestoreDC(mem, saved_dc); }
+        BitBlt(hdc, dirty.left, dirty.top, dirty_w, dirty_h, mem, dirty.left, dirty.top, SRCCOPY);
         EndPaint(hwnd, &ps);
     }
 }
@@ -2730,6 +2956,14 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRES
         match msg {
             WM_NCCALCSIZE => DefWindowProcW(hwnd, msg, wparam, lparam),
             WM_NCCREATE => { DefWindowProcW(hwnd, msg, wparam, lparam); 1 }
+            WM_DPICHANGED => {
+                if lparam != 0 {
+                    let suggested = &*(lparam as *const RECT);
+                    let new_dpi = (wparam & 0xFFFF) as u32;
+                    apply_settings_dpi_change(hwnd, new_dpi, suggested);
+                }
+                0
+            }
             WM_ERASEBKGND => 1,
             WM_PAINT => {
                 paint_shell(hwnd);
@@ -2826,10 +3060,11 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRES
                     let within = (y - s(NAV_TOP)) % s(NAV_PITCH) < s(NAV_H);
                     if within && i >= 0 && (i as usize) < PAGE_ORDER.len() { Some(i as u8) } else { None }
                 } else { None };
-                let changed = with_state(hwnd, |s| {
-                    if s.hover_nav != idx { s.hover_nav = idx; true } else { false }
-                }).unwrap_or(false);
-                if changed { InvalidateRect(hwnd, ptr::null(), 0); }
+                let (changed, old) = with_state(hwnd, |s| {
+                    let old = s.hover_nav;
+                    if old != idx { s.hover_nav = idx; (true, old) } else { (false, old) }
+                }).unwrap_or((false, None));
+                if changed { invalidate_nav_items(hwnd, old, idx); }
                 let mut tme: TRACKMOUSEEVENT = std::mem::zeroed();
                 tme.cbSize = std::mem::size_of::<TRACKMOUSEEVENT>() as u32;
                 tme.dwFlags = TME_LEAVE;
@@ -2838,16 +3073,15 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRES
                 0
             }
             WM_MOUSELEAVE => {
-                let changed = with_state(hwnd, |s| {
-                    if s.hover_nav.take().is_some() { true } else { false }
-                }).unwrap_or(false);
-                if changed { InvalidateRect(hwnd, ptr::null(), 0); }
+                let old = with_state(hwnd, |s| s.hover_nav.take()).flatten();
+                if let Some(old) = old { invalidate_nav_items(hwnd, Some(old), None); }
                 0
             }
             WM_LBUTTONDOWN => {
                 // Clicking blank content (or a static label / non-edit child,
                 // handled below via WM_PARENTNOTIFY) drops edit focus, matching
                 // iced text_input's unfocus-on-click-outside behavior.
+                ui::close_active_picker();
                 SetFocus(hwnd);
                 let x = crate::loword_lparam(lparam) as i32;
                 let y = crate::hiword_lparam(lparam) as i32;
@@ -2881,7 +3115,10 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRES
                     // its click from firing. Static labels are non-interactive
                     // and can drop edit focus immediately; buttons and lists
                     // drop it from their WM_COMMAND notification instead.
-                    if !interactive { SetFocus(hwnd); }
+                    if !interactive {
+                        ui::close_active_picker();
+                        SetFocus(hwnd);
+                    }
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
@@ -2950,14 +3187,19 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRES
                         _ => {}
                     }
                     if code == 0x0100 || code == 0x0200 { // EN_SETFOCUS / EN_KILLFOCUS
-                        with_state(hwnd, |s| {
+                        let (old, new) = with_state(hwnd, |s| {
+                            let old = s.focused_edit;
                             if code == 0x0100 {
                                 s.focused_edit = Some(id);
-                            } else if s.focused_edit == Some(id) {
+                            } else if old == Some(id) {
                                 s.focused_edit = None;
                             }
-                        });
-                        InvalidateRect(hwnd, ptr::null(), 0);
+                            (old, s.focused_edit)
+                        }).unwrap_or((None, None));
+                        if old != new {
+                            if let Some(x) = old { invalidate_field_frame(hwnd, x); }
+                            if let Some(x) = new { invalidate_field_frame(hwnd, x); }
+                        }
                     }
                 }
                 let ops_before = with_state(hwnd, |s| s.operations.len()).unwrap_or(0);
@@ -2968,7 +3210,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRES
                     let should_emit = match code {
                         0x0300 => is_setting_edit_id(id), // EN_CHANGE
                         0 => !matches!(id, ID_LANGUAGE_JAPANESE | ID_LANGUAGE_OCR
-                            | ID_TTS_ENGINE_CONFIGURE | ID_DICT_DETAILS | ID_ONLINE_MODEL_PICK)
+                            | ID_TTS_ENGINE_CONFIGURE | ID_DICT_DETAILS)
                             && !is_picker_id(id),
                         _ => false,
                     };

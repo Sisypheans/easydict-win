@@ -1,42 +1,17 @@
-//! Self-drawn top bar.
+//! Self-drawn top bar shared by the main window and the quick popup.
 //!
-//! Geometry follows the Windows design grid: 40x40 logical hit targets on a
-//! 46 px bar, 20 px Segoe Fluent Icons centred in each target, and an
-//! IME-capable native Edit child for text input. Navigation/action buttons sit
-//! left-to-right immediately after the title (main) or the search box (quick);
-//! window controls sit at the far right: minimize, maximize/restore, close.
-//! The quick popup omits minimize, keeps close pinned right, and uses a search
-//! box two thirds as wide as before with the action cluster following it.
+//! Both window roles use the same vector GDI + 4x supersampled drawing path
+//! (no icon-font fallback), so icon shapes, stroke weight and hover chips stay
+//! identical. Quick mode additionally draws the rounded outline around its
+//! search Edit. Geometry: main actions and window controls sit at the right,
+//! while quick actions follow the search box and Close stays pinned right.
 
 use windows_sys::Win32::Foundation::{POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::*;
 
 use crate::Theme;
 use crate::dpi::scale_size;
-use crate::i18n::strings;
-use crate::window::wide;
-
-/// Segoe Fluent Icons PUA codepoints.
-const GLYPH_BACK: u16 = 0xE72B;
-const GLYPH_FORWARD: u16 = 0xE72A;
-const GLYPH_VOLUME: u16 = 0xE767;
-const GLYPH_FAVORITE: u16 = 0xE734;
-const GLYPH_FAVORITE_FILLED: u16 = 0xE735;
-const GLYPH_PIN: u16 = 0xE718;
-const GLYPH_SETTINGS: u16 = 0xE713;
-/// Segoe Fluent Icons "OpenInNewWindow": jump from the quick popup to the
-/// persistent main lookup window carrying the current query.
-const GLYPH_OPEN_MAIN: u16 = 0xE8A7;
-const ICON_FONT: &str = "Segoe Fluent Icons";
-const FALLBACK_ICON_FONT: &str = "Segoe MDL2 Assets";
-
-/// COLORREF (0x00BBGGRR) of #E11B22, the active pin/favorite colour.
-const PIN_ACTIVE: u32 = 0x0022_1BE1;
-/// iced's `button::subtle` hover background: `palette.background.weaker`
-/// (`deviate(background, 0.07)` in the iced palette module). Our bar uses the
-/// light card #FFFFFF and dark card #2B2B2B as its base.
-const HOVER_LIGHT: u32 = 0x00E8E8E8;
-const HOVER_DARK: u32 = 0x003D3D3D;
+use crate::window_role::WindowRole;
 
 pub(crate) const BAR_HEIGHT: i32 = 44;
 pub(crate) const BUTTON: i32 = 40;
@@ -46,7 +21,6 @@ const DESIGN_BUTTON: i32 = 30;
 const DESIGN_GAP: i32 = 2;
 const DESIGN_RIGHT_PAD: i32 = 8;
 const DESIGN_SEP_GAP: i32 = 6;
-const ICON: i32 = 20;
 const SEARCH_LEFT: i32 = 8;
 const SEARCH_HEIGHT: i32 = 36;
 const MAX_SEARCH_WIDTH: i32 = 440;
@@ -93,19 +67,6 @@ const MAIN_WINDOW_ACTIONS: [BarAction; 3] = [
     BarAction::Close,
 ];
 
-fn glyph(action: BarAction, favorite: bool) -> u16 {
-    match action {
-        BarAction::HistoryBack => GLYPH_BACK,
-        BarAction::HistoryForward => GLYPH_FORWARD,
-        BarAction::Pronounce => GLYPH_VOLUME,
-        BarAction::Favorite => if favorite { GLYPH_FAVORITE_FILLED } else { GLYPH_FAVORITE },
-        BarAction::Pin => GLYPH_PIN,
-        BarAction::OpenMain => GLYPH_OPEN_MAIN,
-        BarAction::Settings => GLYPH_SETTINGS,
-        BarAction::Minimize | BarAction::MaximizeRestore | BarAction::Close => 0,
-    }
-}
-
 pub(crate) fn bar_height(dpi: u32) -> i32 {
     scale_size((920, BAR_HEIGHT), dpi).1
 }
@@ -145,12 +106,12 @@ pub(crate) fn search_box_rect(width: i32, dpi: u32) -> (i32, i32, i32, i32) {
 
 /// Bounds of a button in the top bar. Returns `(left, top, right, bottom)`.
 pub(crate) fn button_rect(
-    action: BarAction, width: i32, dpi: u32, main_mode: bool,
+    action: BarAction, width: i32, dpi: u32, role: WindowRole,
 ) -> (i32, i32, i32, i32) {
     let button = button_size(dpi);
     let bar = bar_height(dpi);
     let top = top_y(dpi, bar, button);
-    if main_mode {
+    if role.is_main() {
         let b = design_button_size(dpi);
         let gap = design_gap(dpi);
         let top = ((bar - b) / 2).max(0);
@@ -185,10 +146,10 @@ pub(crate) fn button_rect(
 /// in, so the clickable area always matches the visible button frame instead
 /// of using the full 46 px bar height.
 pub(crate) fn action_at(
-    x: i32, y: i32, width: i32, dpi: u32, main_mode: bool,
+    x: i32, y: i32, width: i32, dpi: u32, role: WindowRole,
 ) -> Option<BarAction> {
     let mut all: Vec<BarAction> = Vec::with_capacity(9);
-    if main_mode {
+    if role.is_main() {
         all.extend_from_slice(&MAIN_ACTIONS);
         all.extend_from_slice(&MAIN_WINDOW_ACTIONS);
     } else {
@@ -196,7 +157,7 @@ pub(crate) fn action_at(
         all.push(BarAction::Close);
     }
     for action in all {
-        let (l, t, r, b) = button_rect(action, width, dpi, main_mode);
+        let (l, t, r, b) = button_rect(action, width, dpi, role);
         if x >= l && x < r && y >= t && y < b {
             return Some(action);
         }
@@ -206,107 +167,16 @@ pub(crate) fn action_at(
 
 pub(crate) fn paint(
     hdc: HDC, width: i32, dpi: u32, theme: Theme, pinned: bool, favorite: bool,
-    main_mode: bool, maximized: bool, hovered: Option<BarAction>,
+    role: WindowRole, maximized: bool, hovered: Option<BarAction>,
 ) {
-    let tokens = theme.tokens();
-    let hover_bg = match theme {
-        Theme::Light => HOVER_LIGHT,
-        Theme::Dark => HOVER_DARK,
-        Theme::HighContrast => tokens.surface,
-    };
-    let bar = bar_height(dpi);
-    let rect = RECT { left: 0, top: 0, right: width, bottom: bar };
     unsafe {
-        let brush = CreateSolidBrush(tokens.card);
-        if !brush.is_null() {
-            FillRect(hdc, &rect, brush);
-            DeleteObject(brush);
-        }
-        SetBkMode(hdc, 1); // TRANSPARENT
-        SetTextColor(hdc, tokens.text);
-
-        if main_mode {
-            paint_design_bar_supersampled(hdc, width, dpi, theme, pinned, favorite, hovered);
-            return;
-        }
-        if main_mode {
-            draw_title(hdc, dpi, &strings().app_title, tokens.text);
-        } else {
-            // Rounded outline around the quick search Edit child.
-            let (left, top, right, bottom) = search_box_rect(width, dpi);
-            let pen = CreatePen(0, 1, tokens.text_secondary);
-            if !pen.is_null() {
-                let old_pen = SelectObject(hdc, pen);
-                let r = scale_size((10, 10), dpi).0;
-                RoundRect(hdc, left, top, right, bottom, r, r);
-                SelectObject(hdc, old_pen);
-                DeleteObject(pen);
-            }
-        }
-
-        let list: &[BarAction] = if main_mode { &MAIN_ACTIONS } else { &QUICK_ACTIONS };
-        let font = icon_font(hdc, dpi);
-        if let Some(font) = font {
-            let old = SelectObject(hdc, font);
-            for action in list {
-                draw_button(
-                    hdc, *action, width, dpi, main_mode, pinned, favorite,
-                    tokens.text, hovered == Some(*action), hover_bg,
-                );
-            }
-            SelectObject(hdc, old);
-            DeleteObject(font);
-        } else {
-            // Fallback: localized labels in the same hit rectangles.
-            let font = crate::ui_font::segoe_ui(hdc, dpi, 12, false);
-            if !font.is_null() {
-                let old = SelectObject(hdc, font);
-                let labels = [
-                    ("<", BarAction::HistoryBack),
-                    (">", BarAction::HistoryForward),
-                    (strings().topbar_pronounce, BarAction::Pronounce),
-                    (strings().topbar_favorite, BarAction::Favorite),
-                    (strings().topbar_pin, BarAction::Pin),
-                    (strings().topbar_main, BarAction::OpenMain),
-                    (strings().settings, BarAction::Settings),
-                ];
-                for (label, action) in labels {
-                    if list.contains(&action) {
-                        let (l, t, r, b) = button_rect(action, width, dpi, main_mode);
-                        if hovered == Some(action) {
-                            fill_rounded(hdc, l, t, r, b, scale_size((920, 2), dpi).1.max(2), hover_bg);
-                        }
-                        draw_centered_text(hdc, label, l, t, r, b);
-                    }
-                }
-                SelectObject(hdc, old);
-                DeleteObject(font);
-            }
-        }
-        // Window controls: crisp 1-DIP line icons (iced-style minimal glyphs),
-        // consistent in the main window and the quick popup.
-        if main_mode {
-            for action in MAIN_WINDOW_ACTIONS {
-                draw_window_button(
-                    hdc, action, width, dpi, main_mode, maximized, tokens.text,
-                    hovered == Some(action), hover_bg,
-                );
-            }
-        } else {
-            draw_window_button(
-                hdc, BarAction::Close, width, dpi, false, false, tokens.text,
-                hovered == Some(BarAction::Close), hover_bg,
-            );
-        }
-
-        // 1px separator instead of a drop shadow.
-        let sep = CreatePen(0, 1, tokens.text_secondary);
-        if !sep.is_null() {
-            let old = SelectObject(hdc, sep);
-            MoveToEx(hdc, 0, bar - 1, std::ptr::null_mut());
-            LineTo(hdc, width, bar - 1);
-            SelectObject(hdc, old);
-            DeleteObject(sep);
+        paint_design_bar_supersampled(
+            hdc, width, dpi, theme, pinned, favorite, role, maximized, hovered,
+        );
+        // Draw the wordmark on the real DC after downscaling so ClearType
+        // text stays crisp; only the icon goes through 4x supersampling.
+        if role.is_main() {
+            draw_main_brand_text(hdc, dpi, theme.is_dark());
         }
     }
 }
@@ -333,7 +203,7 @@ fn blend_cr(a: u32, b: u32, t: f32) -> u32 {
 /// arc, gear tooth and rounded hover chip smooth.
 unsafe fn paint_design_bar_supersampled(
     hdc: HDC, width: i32, dpi: u32, theme: Theme, pinned: bool, favorite: bool,
-    hovered: Option<BarAction>,
+    role: WindowRole, maximized: bool, hovered: Option<BarAction>,
 ) {
     let bar = bar_height(dpi);
     if width <= 0 || bar <= 0 { return; }
@@ -347,7 +217,7 @@ unsafe fn paint_design_bar_supersampled(
         SetMapMode(mem, MM_ANISOTROPIC);
         SetWindowExtEx(mem, width, bar, std::ptr::null_mut());
         SetViewportExtEx(mem, width * SS, bar * SS, std::ptr::null_mut());
-        paint_design_bar(mem, width, dpi, theme, pinned, favorite, hovered);
+        paint_design_bar(mem, width, dpi, theme, pinned, favorite, role, maximized, hovered);
         // StretchBlt operates in device pixels on both DCs: restore MM_TEXT
         // before the final blit (otherwise the source rectangle is mapped a
         // second time and only a fraction of the bitmap is copied).
@@ -362,11 +232,10 @@ unsafe fn paint_design_bar_supersampled(
     }
 }
 
-/// Design C main top bar: white surface, hairline bottom border, compact
-/// right-aligned monoline actions, divider and line-drawn window controls.
+/// Design C top bar, used by both the main window and the quick popup.
 unsafe fn paint_design_bar(
     hdc: HDC, width: i32, dpi: u32, theme: Theme, pinned: bool, favorite: bool,
-    hovered: Option<BarAction>,
+    role: WindowRole, maximized: bool, hovered: Option<BarAction>,
 ) {
     let dark = theme.is_dark();
     let (bg, border, icon, hover, active) = if dark {
@@ -397,47 +266,185 @@ unsafe fn paint_design_bar(
             DeleteObject(line);
         }
         SetBkMode(hdc, 1);
-        for action in MAIN_ACTIONS {
-            let is_active = (pinned && action == BarAction::Pin)
-                || (favorite && action == BarAction::Favorite);
-            draw_design_action(
-                hdc, action, width, dpi, icon, hover, active, is_active,
-                hovered == Some(action),
-            );
-        }
-        // Divider between the action cluster and the window controls.
-        let (min_l, _, _, _) = button_rect(BarAction::Minimize, width, dpi, true);
-        let dx = min_l - scale_size((920, 4), dpi).1;
-        let gap_y = scale_size((920, 7), dpi).1;
-        let top = bar / 2 - gap_y;
-        let bottom = bar / 2 + gap_y;
-        let sep_col = if dark {
-            cr(0x33, 0x40, 0x54)
+        if role.is_main() {
+            draw_main_brand_icon(hdc, dpi, dark);
+            for action in MAIN_ACTIONS {
+                let is_active = (pinned && action == BarAction::Pin)
+                    || (favorite && action == BarAction::Favorite);
+                draw_design_action(
+                    hdc, action, width, dpi, WindowRole::Main, icon, hover, active, is_active,
+                    hovered == Some(action),
+                );
+            }
+            // Divider between the action cluster and the window controls.
+            let (min_l, _, _, _) =
+                button_rect(BarAction::Minimize, width, dpi, WindowRole::Main);
+            let dx = min_l - scale_size((920, 4), dpi).1;
+            let gap_y = scale_size((920, 7), dpi).1;
+            let top = bar / 2 - gap_y;
+            let bottom = bar / 2 + gap_y;
+            let sep_col = if dark {
+                cr(0x33, 0x40, 0x54)
+            } else {
+                blend_cr(bg, cr(0x82, 0x8E, 0x9E), 0.28)
+            };
+            let sep_pen = CreatePen(0, 1, sep_col);
+            if !sep_pen.is_null() {
+                let old = SelectObject(hdc, sep_pen);
+                MoveToEx(hdc, dx, top, std::ptr::null_mut());
+                LineTo(hdc, dx, bottom);
+                SelectObject(hdc, old);
+                DeleteObject(sep_pen);
+            }
+            for action in MAIN_WINDOW_ACTIONS {
+                draw_design_window_button(
+                    hdc, action, width, dpi, WindowRole::Main, icon, hover,
+                    hovered == Some(action), maximized,
+                );
+            }
         } else {
-            blend_cr(bg, cr(0x82, 0x8E, 0x9E), 0.28)
-        };
-        let sep_pen = CreatePen(0, 1, sep_col);
-        if !sep_pen.is_null() {
-            let old = SelectObject(hdc, sep_pen);
-            MoveToEx(hdc, dx, top, std::ptr::null_mut());
-            LineTo(hdc, dx, bottom);
-            SelectObject(hdc, old);
-            DeleteObject(sep_pen);
-        }
-        for action in MAIN_WINDOW_ACTIONS {
+            // Rounded outline around the quick search Edit child, matching the
+            // main-window input styling.
+            let (left, top, right, bottom) = search_box_rect(width, dpi);
+            let pen = CreatePen(0, 1, icon);
+            if !pen.is_null() {
+                let old_pen = SelectObject(hdc, pen);
+                let r = scale_size((920, 10), dpi).1;
+                let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                RoundRect(hdc, left, top, right, bottom, r, r);
+                SelectObject(hdc, old_brush);
+                SelectObject(hdc, old_pen);
+                DeleteObject(pen);
+            }
+            for action in QUICK_ACTIONS {
+                let is_active = (pinned && action == BarAction::Pin)
+                    || (favorite && action == BarAction::Favorite);
+                draw_design_action(
+                    hdc, action, width, dpi, WindowRole::Quick, icon, hover, active, is_active,
+                    hovered == Some(action),
+                );
+            }
             draw_design_window_button(
-                hdc, action, width, dpi, icon, active, hover, hovered == Some(action),
-                bar,
+                hdc, BarAction::Close, width, dpi, WindowRole::Quick, icon, hover,
+                hovered == Some(BarAction::Close), false,
             );
         }
     }
 }
 
-unsafe fn draw_design_action(
-    hdc: HDC, action: BarAction, width: i32, dpi: u32, icon: u32, hover: u32,
-    active: u32, is_active: bool, hovered: bool,
+fn brand_px(dpi: u32, v: i32) -> i32 {
+    scale_size((920, v), dpi).1.max(1)
+}
+
+/// Blue rounded-square open-book app mark for the main-window top bar.
+/// Drawn in the 4x supersampled pass so curves and polygon edges stay smooth.
+unsafe fn draw_main_brand_icon(hdc: HDC, dpi: u32, dark: bool) {
+    let bar = bar_height(dpi);
+    let size = brand_px(dpi, 22);
+    let left = brand_px(dpi, 16);
+    let top = ((bar - size) / 2).max(0);
+    let radius = brand_px(dpi, 5) * 2;
+    let base = if dark { cr(0x2E, 0x66, 0xD0) } else { cr(0x35, 0x72, 0xDC) };
+    unsafe {
+        let brush = CreateSolidBrush(base);
+        let pen = CreatePen(PS_SOLID, 1, base);
+        if !brush.is_null() && !pen.is_null() {
+            let old_brush = SelectObject(hdc, brush);
+            let old_pen = SelectObject(hdc, pen);
+            RoundRect(hdc, left, top, left + size, top + size, radius, radius);
+            SelectObject(hdc, old_pen);
+            SelectObject(hdc, old_brush);
+        }
+        if !pen.is_null() { DeleteObject(pen); }
+        if !brush.is_null() { DeleteObject(brush); }
+    }
+    let k = size as f32 / 22.0;
+    let white = cr(0xFA, 0xFC, 0xFF);
+    let left_page = [(4.2, 6.4), (10.2, 8.1), (10.2, 16.7), (4.2, 15.1)];
+    let right_page = [(17.8, 6.4), (11.8, 8.1), (11.8, 16.7), (17.8, 15.1)];
+    let bookmark = [(13.4, 15.3), (16.2, 15.0), (16.2, 19.2), (14.8, 18.3), (13.4, 19.2)];
+    unsafe {
+        fill_brand_polygon(hdc, left, top, k, &left_page, white);
+        fill_brand_polygon(hdc, left, top, k, &right_page, white);
+        fill_brand_polygon(hdc, left, top, k, &bookmark, cr(0xF7, 0x8A, 0x3A));
+        stroke_brand_polyline(hdc, left, top, k, &[(10.2, 8.1), (9.9, 12.2), (10.2, 16.7)], cr(0x8F, 0xB4, 0xF4), 1);
+    }
+}
+
+unsafe fn brand_points(ox: i32, oy: i32, k: f32, pts: &[(f32, f32)]) -> Vec<POINT> {
+    pts.iter().map(|&(x, y)| {
+        POINT {
+            x: ox + (x * k).round() as i32,
+            y: oy + (y * k).round() as i32,
+        }
+    }).collect()
+}
+
+unsafe fn fill_brand_polygon(
+    hdc: HDC, ox: i32, oy: i32, k: f32, pts: &[(f32, f32)], color: u32,
 ) {
-    let rect = button_rect(action, width, dpi, true);
+    let mut p = unsafe { brand_points(ox, oy, k, pts) };
+    unsafe {
+        let brush = CreateSolidBrush(color);
+        if !brush.is_null() && !p.is_empty() {
+            let old = SelectObject(hdc, brush);
+            Polygon(hdc, p.as_mut_ptr(), p.len() as i32);
+            SelectObject(hdc, old);
+            DeleteObject(brush);
+        }
+    }
+}
+
+unsafe fn stroke_brand_polyline(
+    hdc: HDC, ox: i32, oy: i32, k: f32, pts: &[(f32, f32)], color: u32, width: i32,
+) {
+    let p = unsafe { brand_points(ox, oy, k, pts) };
+    if p.len() < 2 { return; }
+    unsafe {
+        let pen = CreatePen(PS_SOLID, width.max(1), color);
+        if !pen.is_null() {
+            let old = SelectObject(hdc, pen);
+            MoveToEx(hdc, p[0].x, p[0].y, std::ptr::null_mut());
+            for pt in &p[1..] { LineTo(hdc, pt.x, pt.y); }
+            SelectObject(hdc, old);
+            DeleteObject(pen);
+        }
+    }
+}
+
+unsafe fn draw_main_brand_text(hdc: HDC, dpi: u32, dark: bool) {
+    let bar = bar_height(dpi);
+    let size = brand_px(dpi, 22);
+    let text_left = brand_px(dpi, 16) + size + brand_px(dpi, 8);
+    let font = crate::ui_font::segoe_ui(hdc, dpi, 15, true);
+    if font.is_null() { return; }
+    unsafe {
+        let old_font = SelectObject(hdc, font as HGDIOBJ);
+        let old_bk = SetBkMode(hdc, TRANSPARENT as i32);
+        let old_color = SetTextColor(hdc, if dark { cr(0xE8, 0xEE, 0xF7) } else { cr(0x1F, 0x2A, 0x37) });
+        let mut rc = RECT {
+            left: text_left,
+            top: 0,
+            right: text_left + brand_px(dpi, 120),
+            bottom: bar,
+        };
+        let mut label: Vec<u16> = "EasyDict".encode_utf16().collect();
+        DrawTextW(
+            hdc, label.as_mut_ptr(), label.len() as i32, &mut rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+        SetTextColor(hdc, old_color);
+        SetBkMode(hdc, old_bk);
+        SelectObject(hdc, old_font);
+        DeleteObject(font as HGDIOBJ);
+    }
+}
+
+unsafe fn draw_design_action(
+    hdc: HDC, action: BarAction, width: i32, dpi: u32, role: WindowRole, icon: u32,
+    hover: u32, active: u32, is_active: bool, hovered: bool,
+) {
+    let rect = button_rect(action, width, dpi, role);
     if hovered {
         unsafe { fill_rounded(hdc, rect.0, rect.1, rect.2, rect.3, scale_size((920, 7), dpi).1.max(2), hover) };
     }
@@ -445,14 +452,14 @@ unsafe fn draw_design_action(
 }
 
 unsafe fn draw_design_window_button(
-    hdc: HDC, action: BarAction, width: i32, dpi: u32, icon: u32, _active: u32,
-    hover: u32, hovered: bool, _bar: i32,
+    hdc: HDC, action: BarAction, width: i32, dpi: u32, role: WindowRole, icon: u32,
+    hover: u32, hovered: bool, maximized: bool,
 ) {
-    let rect = button_rect(action, width, dpi, true);
+    let rect = button_rect(action, width, dpi, role);
     if hovered {
         unsafe { fill_rounded(hdc, rect.0, rect.1, rect.2, rect.3, scale_size((920, 7), dpi).1.max(2), hover) };
     }
-    unsafe { draw_design_window_icon(hdc, action, rect, dpi, icon) };
+    unsafe { draw_design_window_icon(hdc, action, rect, dpi, icon, maximized) };
 }
 
 struct IconGrid {
@@ -572,6 +579,17 @@ unsafe fn draw_design_icon(
                 stroke_polyline(hdc, &grid, &body, true);
                 stroke_polyline(hdc, &grid, &[(12.0, 12.0), (12.0, 20.5)], false);
             }
+            BarAction::OpenMain => {
+                // Jump from the quick popup to the persistent main window:
+                // an arrow leaving a framed panel.
+                stroke_polyline(
+                    hdc, &grid,
+                    &[(8.0, 5.0), (4.0, 5.0), (4.0, 19.0), (18.0, 19.0), (18.0, 15.0)],
+                    false,
+                );
+                stroke_polyline(hdc, &grid, &[(10.0, 14.0), (20.0, 4.0)], false);
+                stroke_polyline(hdc, &grid, &[(14.0, 4.0), (20.0, 4.0), (20.0, 10.0)], false);
+            }
             BarAction::Settings => {
                 // Eight-tooth cog silhouette + hub hole (recognisable gear
                 // rather than a circle with eight radial ticks).
@@ -599,6 +617,7 @@ unsafe fn draw_design_icon(
 
 unsafe fn draw_design_window_icon(
     hdc: HDC, action: BarAction, rect: (i32, i32, i32, i32), dpi: u32, color: u32,
+    maximized: bool,
 ) {
     let grid = IconGrid::new(rect, dpi, 15);
     unsafe {
@@ -608,6 +627,19 @@ unsafe fn draw_design_window_icon(
         let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
         match action {
             BarAction::Minimize => stroke_polyline(hdc, &grid, &[(5.0, 12.0), (19.0, 12.0)], false),
+            BarAction::MaximizeRestore if maximized => {
+                // Restore: back window corner behind a smaller front frame.
+                stroke_polyline(
+                    hdc, &grid,
+                    &[(8.0, 6.0), (18.0, 6.0), (18.0, 16.0)],
+                    false,
+                );
+                stroke_polyline(
+                    hdc, &grid,
+                    &[(5.0, 9.0), (15.0, 9.0), (15.0, 19.0), (5.0, 19.0)],
+                    true,
+                );
+            }
             BarAction::MaximizeRestore => {
                 let (l, t) = grid.p(5.0, 5.0);
                 let (r, b) = grid.p(19.0, 19.0);
@@ -625,7 +657,7 @@ unsafe fn draw_design_window_icon(
     }
 }
 
-/// iced's `border::rounded(2)`: a 2 logical-pixel radius filled hover quad.
+/// Filled rounded hover chip for top-bar buttons.
 unsafe fn fill_rounded(
     hdc: HDC, l: i32, t: i32, r: i32, b: i32, radius: i32, color: u32,
 ) {
@@ -643,148 +675,3 @@ unsafe fn fill_rounded(
         if !brush.is_null() { DeleteObject(brush); }
     }
 }
-
-unsafe fn draw_button(
-    hdc: HDC, action: BarAction, width: i32, dpi: u32, main_mode: bool,
-    pinned: bool, favorite: bool, base_text: u32, hovered: bool, hover_bg: u32,
-) {
-    let (l, t, r, b) = button_rect(action, width, dpi, main_mode);
-    if hovered {
-        unsafe { fill_rounded(hdc, l, t, r, b, scale_size((920, 2), dpi).1.max(2), hover_bg) };
-    }
-    let active = (pinned && action == BarAction::Pin)
-        || (favorite && action == BarAction::Favorite);
-    if active {
-        unsafe { SetTextColor(hdc, PIN_ACTIVE) };
-    }
-    let glyph = glyph(action, favorite);
-    let ch = [glyph];
-    let glyph_px = scale_size((920, ICON), dpi).1;
-    // Centre using actual text metrics so each glyph sits exactly in its frame.
-    let mut size = windows_sys::Win32::Foundation::SIZE { cx: glyph_px, cy: glyph_px };
-    unsafe { GetTextExtentPoint32W(hdc, ch.as_ptr(), 1, &mut size) };
-    let x = l + ((r - l) - size.cx) / 2;
-    let y = t + ((b - t) - size.cy) / 2;
-    unsafe { TextOutW(hdc, x, y, ch.as_ptr(), 1) };
-    if active {
-        unsafe { SetTextColor(hdc, base_text) };
-    }
-}
-
-/// Thin line window-control glyphs drawn with GDI pens, avoiding icon-font
-/// fallback differences between Windows versions while matching iced's clean
-/// monoline control style.
-unsafe fn draw_window_button(
-    hdc: HDC, action: BarAction, width: i32, dpi: u32, main_mode: bool,
-    maximized: bool, color: u32, hovered: bool, hover_bg: u32,
-) {
-    let (l, t, r, b) = button_rect(action, width, dpi, main_mode);
-    if hovered {
-        unsafe { fill_rounded(hdc, l, t, r, b, scale_size((920, 2), dpi).1.max(2), hover_bg) };
-    }
-    let cx = (l + r) / 2;
-    let cy = (t + b) / 2;
-    let s = scale_size((920, 10), dpi).1.max(6);
-    let stroke = ((dpi as f32 / 96.0).floor() as i32).max(1);
-    unsafe {
-        let pen = CreatePen(0, stroke, color);
-        let old_pen = SelectObject(hdc, pen);
-        let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-        match action {
-            BarAction::Minimize => {
-                MoveToEx(hdc, cx - s / 2, cy, std::ptr::null_mut());
-                LineTo(hdc, cx + s / 2, cy);
-            }
-            BarAction::MaximizeRestore if !maximized => {
-                Rectangle(hdc, cx - s / 2, cy - s / 2, cx + s / 2 + 1, cy + s / 2 + 1);
-            }
-            BarAction::MaximizeRestore => {
-                // Restore: overlapping front window + back window corner.
-                let fl = cx - s / 2;
-                let ft = cy - s / 2 + 3;
-                let fr = cx + s / 2 - 3;
-                let fb = cy + s / 2;
-                Rectangle(hdc, fl, ft, fr + 1, fb + 1);
-                let pts = [
-                    POINT { x: fl + 3, y: cy - s / 2 },
-                    POINT { x: cx + s / 2 + 1, y: cy - s / 2 },
-                    POINT { x: cx + s / 2 + 1, y: fb - 3 },
-                ];
-                Polyline(hdc, pts.as_ptr(), pts.len() as i32);
-            }
-            BarAction::Close => {
-                MoveToEx(hdc, cx - s / 2, cy - s / 2, std::ptr::null_mut());
-                LineTo(hdc, cx + s / 2 + 1, cy + s / 2 + 1);
-                MoveToEx(hdc, cx + s / 2, cy - s / 2, std::ptr::null_mut());
-                LineTo(hdc, cx - s / 2 - 1, cy + s / 2 + 1);
-            }
-            _ => {}
-        }
-        SelectObject(hdc, old_brush);
-        SelectObject(hdc, old_pen);
-        DeleteObject(pen);
-    }
-}
-
-unsafe fn draw_title(hdc: HDC, dpi: u32, title: &str, color: u32) {
-    let font = crate::ui_font::segoe_ui(hdc, dpi, 14, true);
-    if font.is_null() { return; }
-    unsafe {
-        let old = SelectObject(hdc, font);
-        SetTextColor(hdc, color);
-        let text = wide(title);
-        let mut size = windows_sys::Win32::Foundation::SIZE { cx: 0, cy: 0 };
-        GetTextExtentPoint32W(hdc, text.as_ptr(), text.len() as i32 - 1, &mut size);
-        let bar = bar_height(dpi);
-        let x = scale_size((920, 16), dpi).1;
-        let y = (bar - size.cy) / 2;
-        TextOutW(hdc, x, y, text.as_ptr(), text.len() as i32 - 1);
-        SelectObject(hdc, old);
-        DeleteObject(font);
-    }
-}
-
-unsafe fn draw_centered_text(hdc: HDC, text: &str, l: i32, t: i32, r: i32, b: i32) {
-    let w = wide(text);
-    let mut size = windows_sys::Win32::Foundation::SIZE { cx: 0, cy: 0 };
-    unsafe { GetTextExtentPoint32W(hdc, w.as_ptr(), w.len() as i32 - 1, &mut size) };
-    let x = l + ((r - l) - size.cx) / 2;
-    let y = t + ((b - t) - size.cy) / 2;
-    unsafe { TextOutW(hdc, x, y, w.as_ptr(), w.len() as i32 - 1) };
-}
-
-unsafe fn icon_font(hdc: HDC, dpi: u32) -> Option<HFONT> {
-    for face in [ICON_FONT, FALLBACK_ICON_FONT] {
-        let font = unsafe { create_icon_font(face, dpi) };
-        if font.is_null() {
-            continue;
-        }
-        unsafe {
-            let old = SelectObject(hdc, font);
-            let mut actual = [0u16; 32];
-            GetTextFaceW(hdc, actual.len() as i32, actual.as_mut_ptr());
-            SelectObject(hdc, old);
-            let end = actual.iter().position(|&c| c == 0).unwrap_or(actual.len());
-            let resolved = String::from_utf16_lossy(&actual[..end]);
-            if resolved.eq_ignore_ascii_case(face) {
-                return Some(font);
-            }
-            DeleteObject(font);
-        }
-    }
-    None
-}
-
-unsafe fn create_icon_font(face: &str, dpi: u32) -> HFONT {
-    let mut lf: LOGFONTW = unsafe { std::mem::zeroed() };
-    lf.lfHeight = -scale_size((920, ICON), dpi).1;
-    let name = wide(face);
-    for (dst, src) in lf.lfFaceName.iter_mut().zip(name.iter()) {
-        *dst = *src;
-    }
-    unsafe { CreateFontIndirectW(&lf) }
-}
-
-/// Ignore unused import warning when POINT is only needed by callers.
-#[allow(dead_code)]
-fn _point_type(_: POINT) {}

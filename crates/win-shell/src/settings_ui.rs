@@ -176,14 +176,13 @@ pub unsafe fn round_rect(
 /// rounded rects so the border width is independent of GDI pen centering.
 pub unsafe fn draw_field_frame(
     hdc: HDC, rc: RECT, rad: i32, fill: COLORREF, border: COLORREF, stroke: i32,
+    bg: COLORREF,
 ) {
     unsafe {
         let w = rc.right - rc.left;
         let h = rc.bottom - rc.top;
         let stroke = stroke.max(1);
         if w <= 0 || h <= 0 { return; }
-        let bg = GetPixel(hdc, rc.left, rc.top);
-        let bg = if bg == CLR_INVALID { fill } else { bg };
         const SS: i32 = 4;
         let mem = CreateCompatibleDC(hdc);
         let bmp = CreateCompatibleBitmap(hdc, w * SS, h * SS);
@@ -471,6 +470,20 @@ struct PickerState {
 }
 
 static PICKER_REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Currently open picker as `(owner, target_id, hwnd)`. Used to toggle the
+/// menu closed when the same picker control is clicked again (iced pick_list
+/// toggles on repeated activation).
+static ACTIVE_PICKER: std::sync::Mutex<Option<(usize, u16, usize)>> = std::sync::Mutex::new(None);
+
+pub fn close_active_picker() {
+    let active = ACTIVE_PICKER.lock().ok().and_then(|mut g| g.take());
+    if let Some((_, _, h)) = active {
+        unsafe {
+            let hwnd = h as HWND;
+            if IsWindow(hwnd) != 0 { PostMessageW(hwnd, WM_CLOSE, 0, 0); }
+        }
+    }
+}
 
 unsafe fn register_picker_class(instance: HINSTANCE) {
     if PICKER_REGISTERED.load(std::sync::atomic::Ordering::Acquire) { return; }
@@ -500,6 +513,26 @@ pub fn open_picker(
     selected: usize, dark: bool,
 ) {
     if items.is_empty() { return; }
+    {
+        let mut active = ACTIVE_PICKER.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((prev_owner, prev_id, prev_hwnd)) = *active {
+            let prev = prev_hwnd as HWND;
+            if unsafe { IsWindow(prev) } != 0 {
+                if prev_owner == owner as usize && prev_id == target_id {
+                    // Second click on the same picker: close instead of reopen.
+                    *active = None;
+                    drop(active);
+                    unsafe { PostMessageW(prev, WM_CLOSE, 0, 0); }
+                    return;
+                }
+            }
+            *active = None;
+            drop(active);
+            if unsafe { IsWindow(prev) } != 0 {
+                unsafe { PostMessageW(prev, WM_CLOSE, 0, 0); }
+            }
+        }
+    }
     let instance = unsafe { GetModuleHandleW(ptr::null()) };
     unsafe { register_picker_class(instance) };
     let dpi = crate::dpi::for_window(owner);
@@ -537,6 +570,9 @@ pub fn open_picker(
         let owned = unsafe { Box::from_raw(raw) };
         unsafe { DeleteObject(owned.font as HGDIOBJ) };
         return;
+    }
+    if let Ok(mut active) = ACTIVE_PICKER.lock() {
+        *active = Some((owner as usize, target_id, hwnd as usize));
     }
     let rad = sc(6);
     unsafe {
@@ -668,12 +704,33 @@ unsafe extern "system" fn picker_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                 let p = picker_state(hwnd);
                 if !p.is_null() {
                     let st = &mut *p;
-                    picker_close(hwnd, st);
+                    // Clicking the owning picker control focuses that button
+                    // before WM_COMMAND arrives; keep the popup alive so that
+                    // click toggles it closed. WM_KILLFOCUS carries the window
+                    // gaining focus in wParam (GetFocus may still be stale here).
+                    let next = wparam as HWND;
+                    let target_focus = !next.is_null()
+                        && (next == st.owner
+                            || (GetParent(next) == st.owner
+                                && GetDlgCtrlID(next) == st.target_id as i32));
+                    if !target_focus {
+                        picker_close(hwnd, st);
+                    }
                 }
+                0
+            }
+            WM_CLOSE => {
+                let p = picker_state(hwnd);
+                if !p.is_null() { picker_close(hwnd, &mut *p); }
                 0
             }
             WM_NCDESTROY => {
                 let p = picker_state(hwnd);
+                if let Ok(mut active) = ACTIVE_PICKER.lock() {
+                    if matches!(*active, Some((_, _, h)) if h == hwnd as usize) {
+                        *active = None;
+                    }
+                }
                 if !p.is_null() {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     let owned = Box::from_raw(p);
@@ -696,7 +753,7 @@ unsafe extern "system" fn picker_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, l
 // WS_OVERLAPPED window, and WM_ERASEBKGND consumed by the custom paint.
 // ---------------------------------------------------------------------------
 
-unsafe fn register_modal_class(
+pub(crate) unsafe fn register_modal_class(
     instance: HINSTANCE, class_name: &str, proc: WNDPROC,
     flag: &std::sync::atomic::AtomicBool,
 ) {
@@ -1272,7 +1329,7 @@ unsafe extern "system" fn list_dialog_wndproc(hwnd: HWND, msg: u32, wparam: WPAR
                 };
                 let focus = GetFocus();
                 let border = if focus == st.list { pal.primary } else { pal.input_border };
-                draw_field_frame(mem, outer, sc(5) + pad, pal.input_bg, border, pad);
+                draw_field_frame(mem, outer, sc(5) + pad, pal.input_bg, border, pad, pal.window_bg);
                 for (id, r, label, kind) in list_dialog_buttons(w, h, dpi, st) {
                     draw_button(mem, r, &label, &pal, st.font,
                         st.hover == Some(id), st.pressed == Some(id), false, false, kind);
@@ -1670,7 +1727,7 @@ unsafe extern "system" fn form_dialog_wndproc(hwnd: HWND, msg: u32, wparam: WPAR
                         right: field.frame.right + pad, bottom: field.frame.bottom + pad,
                     };
                     let border = if focus == field.edit { pal.primary } else { pal.input_border };
-                    draw_field_frame(mem, outer, sc(5) + pad, pal.input_bg, border, pad);
+                    draw_field_frame(mem, outer, sc(5) + pad, pal.input_bg, border, pad, pal.window_bg);
                 }
                 for (id, r, label, kind) in form_buttons(st, w, h) {
                     draw_button(mem, r, &label, &pal, st.font,

@@ -27,7 +27,8 @@ use windows_sys::Win32::Graphics::Gdi::{
     DT_VCENTER, HBRUSH, HDC, HGDIOBJ, HFONT, PAINTSTRUCT, SRCCOPY, TEXTMETRICW, TRANSPARENT,
 };
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    SetClipboardData,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
@@ -41,6 +42,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::window::wide;
+use crate::window_role::WindowRole;
 
 const DEFAULT_GUI_FONT_U32: i32 = 17;
 
@@ -91,6 +93,9 @@ static PROGRAMMATIC: AtomicBool = AtomicBool::new(false);
 static SUBMITTED: Mutex<Option<String>> = Mutex::new(None);
 static EDIT_FONT: AtomicUsize = AtomicUsize::new(0);
 static EDIT_FONT_KEY: AtomicUsize = AtomicUsize::new(0);
+/// Whether the search box currently lives in the main window (sidebar) or the
+/// quick popup; used by the suggestion panel to choose its anchor width.
+static MAIN_MODE: AtomicBool = AtomicBool::new(false);
 /// Logical pixel size of the current search input font (16 quick / 18 main).
 /// The suggestion popup derives its font as `font_px() - 2`.
 static EDIT_FONT_PX: AtomicU32 = AtomicU32::new(16);
@@ -109,6 +114,20 @@ struct ClickInfo {
     x: i32,
     y: i32,
     at: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MutationKind {
+    Typing,
+    Backspace,
+    Delete,
+}
+
+#[derive(Clone)]
+struct UndoSnapshot {
+    chars: Vec<char>,
+    caret: usize,
+    anchor: Option<usize>,
 }
 
 #[derive(Default)]
@@ -132,7 +151,10 @@ struct EditState {
     hint: String,
     preedit: String,
     composing: bool,
-    main_mode: bool,
+    role: WindowRole,
+    undo_stack: Vec<UndoSnapshot>,
+    redo_stack: Vec<UndoSnapshot>,
+    last_coalesce: Option<(MutationKind, Instant)>,
 }
 
 impl EditState {
@@ -173,6 +195,112 @@ impl EditState {
         }
     }
 
+    /// Grapheme-cluster boundaries expressed as `chars: Vec<char>` indices,
+    /// derived from UAX #29 segmentation of the UTF-8 text. Editing and caret
+    /// movement step between these boundaries instead of single code points,
+    /// matching iced/cosmic-text's user-perceived character behavior.
+    fn grapheme_boundaries(&self) -> Vec<usize> {
+        let text: String = self.chars.iter().collect();
+        let mut out = Vec::with_capacity(self.chars.len() + 1);
+        out.push(0);
+        let mut chars = 0usize;
+        for (_, g) in text.grapheme_indices(true) {
+            chars += g.chars().count();
+            out.push(chars);
+        }
+        out
+    }
+
+    fn prev_boundary(&self, idx: usize) -> usize {
+        if idx == 0 { return 0; }
+        self.grapheme_boundaries()
+            .into_iter()
+            .rev()
+            .find(|&b| b < idx)
+            .unwrap_or(0)
+    }
+
+    fn next_boundary(&self, idx: usize) -> usize {
+        let len = self.chars.len();
+        if idx >= len { return len; }
+        self.grapheme_boundaries()
+            .into_iter()
+            .find(|&b| b > idx)
+            .unwrap_or(len)
+    }
+
+    fn snap_boundary(&self, idx: usize) -> usize {
+        let idx = idx.min(self.chars.len());
+        let boundaries = self.grapheme_boundaries();
+        if boundaries.contains(&idx) { return idx; }
+        let mut best = boundaries[0];
+        let mut best_dist = idx.abs_diff(best);
+        for b in boundaries.into_iter().skip(1) {
+            let d = idx.abs_diff(b);
+            if d < best_dist {
+                best = b;
+                best_dist = d;
+            }
+        }
+        best
+    }
+
+    fn snapshot(&self) -> UndoSnapshot {
+        UndoSnapshot {
+            chars: self.chars.clone(),
+            caret: self.caret,
+            anchor: self.anchor,
+        }
+    }
+
+    fn restore(&mut self, snap: UndoSnapshot) {
+        self.chars = snap.chars;
+        self.caret = snap.caret.min(self.chars.len());
+        self.anchor = snap.anchor.map(|a| a.min(self.chars.len()));
+        self.mode = SelectMode::Char;
+        self.dragging = false;
+        self.drag_x = None;
+    }
+
+    fn record_undo(&mut self, kind: Option<MutationKind>) {
+        let now = Instant::now();
+        let coalesce = match (kind, self.last_coalesce) {
+            (Some(k), Some((prev, at))) =>
+                k == prev && now.saturating_duration_since(at) <= Duration::from_millis(1000),
+            _ => false,
+        };
+        if !coalesce {
+            self.undo_stack.push(self.snapshot());
+            if self.undo_stack.len() > 200 {
+                self.undo_stack.remove(0);
+            }
+        }
+        self.redo_stack.clear();
+        self.last_coalesce = kind.map(|k| (k, now));
+    }
+
+    fn break_coalesce(&mut self) {
+        self.last_coalesce = None;
+    }
+
+    fn undo(&mut self) -> bool {
+        let Some(snap) = self.undo_stack.pop() else { return false; };
+        let current = self.snapshot();
+        self.redo_stack.push(current);
+        self.restore(snap);
+        self.break_coalesce();
+        true
+    }
+
+    fn redo(&mut self) -> bool {
+        let Some(snap) = self.redo_stack.pop() else { return false; };
+        let current = self.snapshot();
+        self.undo_stack.push(current);
+        self.restore(snap);
+        self.break_coalesce();
+        true
+    }
+
     fn clamp_caret(&mut self) {
         self.caret = self.caret.min(self.chars.len());
         if let Some(a) = self.anchor.as_mut() {
@@ -191,17 +319,20 @@ impl EditState {
 
     fn insert(&mut self, ch: char) -> bool {
         if ch.is_control() { return false; }
+        self.record_undo(Some(MutationKind::Typing));
         self.replace_selection(&[ch])
     }
 
     fn insert_str(&mut self, s: &str) -> bool {
         let chars: Vec<char> = s.chars().filter(|c| !c.is_control()).collect();
         if chars.is_empty() { return false; }
+        self.record_undo(None);
         self.replace_selection(&chars)
     }
 
     fn backspace(&mut self) -> bool {
         if let Some((start, end)) = self.selection() {
+            self.record_undo(None);
             self.chars.drain(start..end);
             self.caret = start;
             self.anchor = None;
@@ -209,13 +340,17 @@ impl EditState {
             return true;
         }
         if self.caret == 0 { return false; }
-        self.caret -= 1;
-        self.chars.remove(self.caret);
+        let target = self.prev_boundary(self.caret.min(self.chars.len()));
+        if target >= self.caret { return false; }
+        self.record_undo(Some(MutationKind::Backspace));
+        self.chars.drain(target..self.caret);
+        self.caret = target;
         true
     }
 
     fn delete_forward(&mut self) -> bool {
         if let Some((start, end)) = self.selection() {
+            self.record_undo(None);
             self.chars.drain(start..end);
             self.caret = start;
             self.anchor = None;
@@ -223,8 +358,17 @@ impl EditState {
             return true;
         }
         if self.caret >= self.chars.len() { return false; }
-        self.chars.remove(self.caret);
+        let target = self.next_boundary(self.caret);
+        if target <= self.caret { return false; }
+        self.record_undo(Some(MutationKind::Delete));
+        self.chars.drain(self.caret..target);
         true
+    }
+
+    fn cut_selection(&mut self) -> bool {
+        if self.selection().is_none() { return false; }
+        self.record_undo(None);
+        self.replace_selection(&[])
     }
 
     fn selected_text(&self) -> Option<String> {
@@ -264,6 +408,10 @@ fn hwnd() -> HWND {
 }
 
 pub(crate) fn edit_hwnd() -> HWND { hwnd() }
+
+pub(crate) fn is_main_mode() -> bool {
+    MAIN_MODE.load(Ordering::Relaxed)
+}
 
 pub(crate) fn is_edit(window: HWND) -> bool {
     let current = EDIT_HWND.load(Ordering::Relaxed);
@@ -334,7 +482,7 @@ pub(crate) fn create(popup: HWND, host: HWND, width: i32, dpi: u32) {
     EDIT_HWND.store(edit as usize, Ordering::Relaxed);
     crate::suggest::init(popup, host);
     crate::suggest::set_dpi(dpi);
-    unsafe { apply_edit_font(edit, dpi, false) };
+    unsafe { apply_edit_font(edit, dpi, WindowRole::Quick) };
     let margin = crate::dpi::scale_size((920, 8), dpi).1;
     unsafe {
         SendMessageW(edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
@@ -344,11 +492,13 @@ pub(crate) fn create(popup: HWND, host: HWND, width: i32, dpi: u32) {
     }
 }
 
-pub(crate) fn layout(width: i32, dpi: u32, main_mode: bool, sidebar_dip: u32) {
+pub(crate) fn layout(width: i32, dpi: u32, role: WindowRole, sidebar_dip: u32) {
     crate::suggest::set_dpi(dpi);
+    let main = role.is_main();
+    MAIN_MODE.store(main, Ordering::Relaxed);
     let edit = hwnd();
     if edit.is_null() { return; }
-    let (left, top, right, bottom) = if main_mode {
+    let (left, top, right, bottom) = if main {
         crate::window::main_search_rect(sidebar_dip, dpi)
     } else {
         crate::topbar::search_box_rect(width, dpi)
@@ -356,13 +506,13 @@ pub(crate) fn layout(width: i32, dpi: u32, main_mode: bool, sidebar_dip: u32) {
     {
         let mut st = lock_state();
         st.dpi = dpi.max(48);
-        st.main_mode = main_mode;
+        st.role = role;
     }
     unsafe {
-        apply_edit_font(edit, dpi, main_mode);
+        apply_edit_font(edit, dpi, role);
         // Design C: the Edit sits between the parent-drawn magnifier and the
         // "/" shortcut badge, with a white background blending into the strip.
-        let (edit_left, edit_top, edit_w, edit_h) = if main_mode {
+        let (edit_left, edit_top, edit_w, edit_h) = if main {
             let inset_l = crate::dpi::scale_size((45, 45), dpi).0;
             let inset_r = crate::dpi::scale_size((48, 48), dpi).0;
             let inset_y = crate::dpi::scale_size((2, 2), dpi).1;
@@ -377,18 +527,19 @@ pub(crate) fn layout(width: i32, dpi: u32, main_mode: bool, sidebar_dip: u32) {
             edit_left, edit_top, edit_w, edit_h,
             SWP_NOACTIVATE | SWP_NOZORDER,
         );
-        let margin = crate::dpi::scale_size((920, if main_mode { 8 } else { 8 }), dpi).1;
-        let left_margin = if main_mode { crate::dpi::scale_size((6, 6), dpi).0 } else { margin };
+        let margin = crate::dpi::scale_size((920, 8), dpi).1;
+        let left_margin = if main { crate::dpi::scale_size((6, 6), dpi).0 } else { margin };
         SendMessageW(edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
             (((left_margin as u32) & 0xFFFF) | (((margin as u32) & 0xFFFF) << 16)) as isize);
     }
     crate::suggest::reposition();
 }
 
-unsafe fn apply_edit_font(edit: HWND, dpi: u32, main_mode: bool) {
-    let px = if main_mode { 14 } else { 16 };
+unsafe fn apply_edit_font(edit: HWND, dpi: u32, role: WindowRole) {
+    let main = role.is_main();
+    let px = if main { 14 } else { 16 };
     EDIT_FONT_PX.store(px as u32, Ordering::Relaxed);
-    let key = ((dpi as usize) << 8) | (main_mode as usize);
+    let key = ((dpi as usize) << 8) | (main as usize);
     if EDIT_FONT_KEY.load(Ordering::Relaxed) == key && EDIT_FONT.load(Ordering::Relaxed) != 0 {
         return;
     }
@@ -532,7 +683,8 @@ fn hit_test(hwnd: HWND, st: &EditState, x_in_text: i32) -> usize {
     }
     if !old.is_null() { unsafe { SelectObject(hdc, old) }; }
     unsafe { ReleaseDC(hwnd, hdc) };
-    best.min(display.len())
+    let best = best.min(display.len());
+    if st.preedit.is_empty() { st.snap_boundary(best) } else { best }
 }
 
 /// iced `mouse::Click::new`: consecutive clicks within 300 ms and 6 DIP
@@ -600,6 +752,7 @@ fn drag_scroll_and_hit(hwnd: HWND, st: &mut EditState, x: i32) {
     let content_x = x + st.scroll - st.margin_left;
     let idx = hit_test(hwnd, st, content_x);
     st.caret = idx;
+    st.break_coalesce();
     if st.mode == SelectMode::Char && st.anchor == Some(st.caret) {
         st.anchor = None;
     }
@@ -664,7 +817,7 @@ struct PaintSnapshot {
     preedit: String,
     display: Vec<char>,
     display_caret: usize,
-    main_mode: bool,
+    role: WindowRole,
 }
 
 fn snapshot() -> PaintSnapshot {
@@ -684,7 +837,7 @@ fn snapshot() -> PaintSnapshot {
         preedit: st.preedit.clone(),
         display: st.display_chars(),
         display_caret: st.display_caret(),
-        main_mode: st.main_mode,
+        role: st.role,
     }
 }
 
@@ -750,7 +903,7 @@ unsafe fn paint_edit(hwnd: HWND, hdc: HDC) {
 
     if s.display.is_empty() {
         if !s.hint.is_empty() {
-            let hint_color = if s.main_mode {
+            let hint_color = if s.role.is_main() {
                 // Design C palette: muted mist-blue placeholder #93A2B4.
                 0x00B4_A293
             } else {
@@ -958,6 +1111,84 @@ fn submit_if_needed() {
     }
 }
 
+fn perform_context_command(hwnd: HWND, cmd: u32) {
+    match cmd {
+        1 => {
+            let changed = lock_state().undo();
+            if changed { after_mutation(hwnd, true); }
+        }
+        2 => {
+            let changed = lock_state().redo();
+            if changed { after_mutation(hwnd, true); }
+        }
+        3 => {
+            let sel = lock_state().selected_text();
+            if let Some(sel) = sel {
+                unsafe { clipboard_write(hwnd, &sel); }
+                let changed = lock_state().cut_selection();
+                after_mutation(hwnd, changed);
+            }
+        }
+        4 => {
+            if let Some(sel) = lock_state().selected_text() {
+                unsafe { clipboard_write(hwnd, &sel); }
+            }
+        }
+        5 => {
+            if let Some(paste) = unsafe { clipboard_read(hwnd) } {
+                let changed = lock_state().insert_str(&paste);
+                after_mutation(hwnd, changed);
+            }
+        }
+        6 => {
+            let mut st = lock_state();
+            st.anchor = Some(0);
+            st.mode = SelectMode::Char;
+            st.caret = st.chars.len();
+            st.break_coalesce();
+            update_scroll(&mut st, hwnd);
+            drop(st);
+            reset_blink(hwnd);
+        }
+        _ => {}
+    }
+}
+
+unsafe fn show_context_menu(hwnd: HWND, x: i32, y: i32) {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() { return; }
+        let (has_sel, can_undo, can_redo) = {
+            let st = lock_state();
+            (st.selection().is_some(), !st.undo_stack.is_empty(), !st.redo_stack.is_empty())
+        };
+        let can_paste = IsClipboardFormatAvailable(CF_UNICODETEXT_RAW) != 0;
+        let s = crate::strings();
+        let flag = |enabled: bool| if enabled { MF_ENABLED } else { MF_GRAYED };
+        let mut add = |flags: u32, id: usize, text: &str| {
+            let w = wide(text);
+            AppendMenuW(menu, flags, id, w.as_ptr());
+        };
+        add(flag(can_undo), 1, s.menu_undo);
+        add(flag(can_redo), 2, s.menu_redo);
+        add(MF_SEPARATOR, 0, "");
+        add(flag(has_sel), 3, s.menu_cut);
+        add(flag(has_sel), 4, s.menu_copy);
+        add(flag(can_paste), 5, s.menu_paste);
+        add(MF_SEPARATOR, 0, "");
+        add(flag(true), 6, s.menu_select_all);
+        SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenuEx(
+            menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, hwnd, ptr::null(),
+        ) as u32;
+        DestroyMenu(menu);
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        if cmd != 0 {
+            perform_context_command(hwnd, cmd);
+        }
+    }
+}
+
 unsafe extern "system" fn edit_wndproc(
     hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM,
 ) -> LRESULT {
@@ -1082,6 +1313,9 @@ unsafe extern "system" fn edit_wndproc(
                     st.scroll = 0;
                     st.preedit.clear();
                     st.composing = false;
+                    st.undo_stack.clear();
+                    st.redo_stack.clear();
+                    st.last_coalesce = None;
                     update_scroll(&mut st, hwnd);
                 }
                 invalidate(hwnd);
@@ -1112,9 +1346,12 @@ unsafe extern "system" fn edit_wndproc(
                 if start > len { start = len; }
                 if end < 0 || end > len { end = len; }
                 let (a, b) = if start <= end { (start as usize, end as usize) } else { (end as usize, start as usize) };
+                let a = st.snap_boundary(a);
+                let b = st.snap_boundary(b);
                 st.anchor = if a != b { Some(a) } else { None };
                 st.mode = SelectMode::Char;
                 st.caret = b;
+                st.break_coalesce();
                 update_scroll(&mut st, hwnd);
                 drop(st);
                 reset_blink(hwnd);
@@ -1169,6 +1406,7 @@ unsafe extern "system" fn edit_wndproc(
                 let kind = classify_click(&mut st, x, y);
                 st.drag_origin = Some(idx);
                 st.caret = idx;
+                st.break_coalesce();
                 match kind {
                     1 => {
                         st.mode = SelectMode::Char;
@@ -1271,16 +1509,16 @@ unsafe extern "system" fn edit_wndproc(
                         let target = match wparam as usize {
                             VK_LEFT => {
                                 if !shift {
-                                    if let Some((a, _)) = st.selection() { a } else { old_caret.saturating_sub(1) }
+                                    if let Some((a, _)) = st.selection() { a } else { st.prev_boundary(old_caret) }
                                 } else {
-                                    old_caret.saturating_sub(1)
+                                    st.prev_boundary(old_caret)
                                 }
                             }
                             VK_RIGHT => {
                                 if !shift {
-                                    if let Some((_, b)) = st.selection() { b } else { (old_caret + 1).min(len) }
+                                    if let Some((_, b)) = st.selection() { b } else { st.next_boundary(old_caret) }
                                 } else {
-                                    (old_caret + 1).min(len)
+                                    st.next_boundary(old_caret)
                                 }
                             }
                             VK_HOME => 0,
@@ -1295,9 +1533,24 @@ unsafe extern "system" fn edit_wndproc(
                             st.mode = SelectMode::Char;
                             st.caret = target;
                         }
+                        st.break_coalesce();
                         update_scroll(&mut st, hwnd);
                         drop(st);
                         reset_blink(hwnd);
+                        return 0;
+                    }
+                    _ if ctrl && (wparam as u8 as char).eq_ignore_ascii_case(&'Z') => {
+                        let changed = if shift {
+                            lock_state().redo()
+                        } else {
+                            lock_state().undo()
+                        };
+                        if changed { after_mutation(hwnd, true); }
+                        return 0;
+                    }
+                    _ if ctrl && (wparam as u8 as char).eq_ignore_ascii_case(&'Y') => {
+                        let changed = lock_state().redo();
+                        if changed { after_mutation(hwnd, true); }
                         return 0;
                     }
                     _ if ctrl && (wparam as u8 as char).eq_ignore_ascii_case(&'A') => {
@@ -1305,6 +1558,7 @@ unsafe extern "system" fn edit_wndproc(
                         st.anchor = Some(0);
                         st.mode = SelectMode::Char;
                         st.caret = st.chars.len();
+                        st.break_coalesce();
                         update_scroll(&mut st, hwnd);
                         drop(st);
                         reset_blink(hwnd);
@@ -1320,7 +1574,7 @@ unsafe extern "system" fn edit_wndproc(
                         let sel = lock_state().selected_text();
                         if let Some(sel) = sel {
                             clipboard_write(hwnd, &sel);
-                            let changed = lock_state().replace_selection(&[]);
+                            let changed = lock_state().cut_selection();
                             after_mutation(hwnd, changed);
                         }
                         return 0;
@@ -1334,6 +1588,21 @@ unsafe extern "system" fn edit_wndproc(
                     }
                     _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
                 }
+            }
+            WM_CONTEXTMENU => {
+                let (x, y) = if lparam == -1 {
+                    let mut p = POINT { x: 0, y: 0 };
+                    GetCursorPos(&mut p);
+                    (p.x, p.y)
+                } else {
+                    ((lparam & 0xFFFF) as i16 as i32, ((lparam >> 16) & 0xFFFF) as i16 as i32)
+                };
+                show_context_menu(hwnd, x, y);
+                return 0;
+            }
+            WM_RBUTTONDOWN => {
+                SetFocus(hwnd);
+                return 0;
             }
             WM_CHAR => {
                 // Swallow Enter/Ctrl+A control characters so no beep is

@@ -143,7 +143,7 @@ impl InlineEdit {
             SendMessageW(edit, EM_SETRECTNP, 0, &format as *const RECT as isize);
             let value = wide(text);
             SetWindowTextW(edit, value.as_ptr());
-            let len = text.chars().count() as usize;
+            let len = text.encode_utf16().count();
             SendMessageW(edit, EM_SETSEL, len, len as isize);
             let orig = SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_subclass as *const () as isize);
             (*state).orig_proc = orig;

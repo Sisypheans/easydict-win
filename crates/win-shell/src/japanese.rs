@@ -7,14 +7,16 @@
 //! polls progress events.
 
 use std::ptr;
-use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Sender};
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::i18n::strings;
@@ -23,6 +25,7 @@ use crate::window::wide;
 use crate::Result;
 
 const CLASS: &str = "EasyDictWinJapanese";
+const WM_APP_JAPANESE_EVENT: u32 = 0x8000 + 19;
 const ID_SOURCE: u16 = 100;
 const ROW_COUNT: usize = 3;
 const ROW_KEYS: [&str; ROW_COUNT] = ["small", "core", "full"];
@@ -78,7 +81,9 @@ struct JapaneseState {
     snapshot: JapaneseSnapshot,
     runner: Arc<JapaneseRunner>,
     tx: Sender<JapaneseEvent>,
-    rx: Receiver<JapaneseEvent>,
+    /// Events pushed by the channel bridge thread; a posted custom message
+    /// wakes the UI thread instead of polling on a 100 ms timer.
+    events: Arc<Mutex<Vec<JapaneseEvent>>>,
     busy_key: Option<String>,
     stage: JapaneseStage,
     downloaded: u64,
@@ -450,11 +455,29 @@ fn dispatch_job(hwnd: HWND, job: JapaneseJob, key: Option<String>) {
     }
 }
 
+fn keyboard_hots(st: &JapaneseState) -> Vec<Hot> {
+    let mut list = Vec::new();
+    if !any_busy(st) {
+        list.push(Hot::Source);
+        for i in 0..ROW_COUNT {
+            let installed = row_dict(st, i).is_some_and(|d| d.installed);
+            if installed {
+                list.push(Hot::Radio(i));
+                list.push(Hot::Update(i));
+                list.push(Hot::Delete(i));
+            } else {
+                list.push(Hot::Download(i));
+            }
+        }
+    }
+    list.push(Hot::Close);
+    list
+}
+
 fn poll_events(hwnd: HWND) {
     let events: Vec<JapaneseEvent> = with_state(hwnd, |st| {
-        let mut out = Vec::new();
-        while let Ok(ev) = st.rx.try_recv() { out.push(ev); }
-        out
+        let mut q = st.events.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *q)
     }).unwrap_or_default();
     if events.is_empty() { return; }
     with_state(hwnd, |st| {
@@ -573,8 +596,19 @@ pub fn show_japanese_settings(
     let title_font = ui::create_font(sc(20, dpi), FW_SEMIBOLD as i32);
     let small_font = ui::create_font(sc(12, dpi), FW_NORMAL as i32);
     let (tx, rx) = mpsc::channel();
+    let events: Arc<Mutex<Vec<JapaneseEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let queue = Arc::clone(&events);
+    let hwnd_usize = hwnd as usize;
+    std::thread::spawn(move || {
+        while let Ok(ev) = rx.recv() {
+            let hwnd = hwnd_usize as HWND;
+            if unsafe { IsWindow(hwnd) } == 0 { break; }
+            if let Ok(mut q) = queue.lock() { q.push(ev); }
+            if unsafe { PostMessageW(hwnd, WM_APP_JAPANESE_EVENT, 0, 0) } == 0 { break; }
+        }
+    });
     let state = Box::new(JapaneseState {
-        snapshot, runner, tx, rx,
+        snapshot, runner, tx, events,
         busy_key: None, stage: JapaneseStage::Fetching, downloaded: 0, total: None,
         done: false, dark, dpi, hover: None, pressed: None,
         result: String::new(), result_ok: true,
@@ -583,7 +617,6 @@ pub fn show_japanese_settings(
     let raw = Box::into_raw(state);
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
-        SetTimer(hwnd, 1, 100, None);
         ui::show_modal_window(parent, hwnd, hwnd);
     }
     let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -597,7 +630,6 @@ pub fn show_japanese_settings(
         if with_state(hwnd, |st| st.done).unwrap_or(true) { break; }
     }
     unsafe {
-        KillTimer(hwnd, 1);
         ui::close_modal_window(parent, hwnd);
         drop(Box::from_raw(raw));
     }
@@ -616,7 +648,39 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRES
         match msg {
             WM_ERASEBKGND => 1,
             WM_PAINT => { paint(hwnd); 0 }
-            WM_TIMER if wparam == 1 => { poll_events(hwnd); 0 }
+            WM_APP_JAPANESE_EVENT => { poll_events(hwnd); 0 }
+            WM_KEYDOWN => {
+                match wparam as u16 {
+                    VK_ESCAPE => {
+                        with_state(hwnd, |st| st.done = true);
+                        PostMessageW(hwnd, WM_NULL, 0, 0);
+                        0
+                    }
+                    VK_RETURN => {
+                        let target = with_state(hwnd, |st| st.hover).flatten().unwrap_or(Hot::Close);
+                        activate_hot(hwnd, target);
+                        0
+                    }
+                    VK_TAB => {
+                        let shift = (GetKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0;
+                        let changed = with_state(hwnd, |st| {
+                            let list = keyboard_hots(st);
+                            if list.is_empty() { return false; }
+                            let next = match (st.hover.and_then(|h| list.iter().position(|&x| x == h)), shift) {
+                                (None, false) => 0,
+                                (None, true) => list.len() - 1,
+                                (Some(i), false) => (i + 1) % list.len(),
+                                (Some(i), true) => (i + list.len() - 1) % list.len(),
+                            };
+                            let target = Some(list[next]);
+                            if st.hover != target { st.hover = target; true } else { false }
+                        }).unwrap_or(false);
+                        if changed { InvalidateRect(hwnd, ptr::null(), 0); }
+                        0
+                    }
+                    _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+                }
+            }
             ui::WM_APP_PICKER_RESULT => {
                 let id = wparam as u16;
                 let index = lparam as usize;

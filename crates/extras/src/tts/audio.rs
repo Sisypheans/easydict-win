@@ -3,16 +3,27 @@
 //!
 //! A single background thread owns the OS audio sink and one `Player`, so
 //! every new sound replaces the previous one and no audio state crosses the
-//! Win32 UI thread.
+//! Win32 UI thread. The sink is opened lazily for playback and dropped as
+//! soon as the queue is empty or playback is stopped; keeping an active WASAPI
+//! render stream open in a tray-only process prevents Windows from entering
+//! automatic sleep.
 
 use std::io::Cursor;
 use std::sync::{Mutex, OnceLock, mpsc};
+use std::time::Duration;
 
-use rodio::{Decoder, DeviceSinkBuilder, Player};
+use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
 
 enum Command {
     Play(Vec<u8>, f32),
     Stop,
+}
+
+/// Field order matters: the `Player` must be dropped before the device sink
+/// that owns its mixer. Dropping the sink closes the native audio stream.
+struct AudioSession {
+    player: Player,
+    _sink: MixerDeviceSink,
 }
 
 #[derive(Debug)]
@@ -44,20 +55,43 @@ impl SoundPlayer {
 }
 
 fn audio_thread(rx: mpsc::Receiver<Command>) {
-    // The device sink must outlive every Player connected to its mixer.
-    let handle = match DeviceSinkBuilder::open_default_sink() {
-        Ok(handle) => Some(handle),
-        Err(e) => {
-            tracing::warn!(%e, "no default audio output device");
-            None
+    let mut session: Option<AudioSession> = None;
+    loop {
+        // While idle (no sink open) block until a command arrives. While a
+        // sink is open, poll so we can close it promptly once playback ends.
+        let next = if session.is_some() {
+            match rx.recv_timeout(Duration::from_millis(40)) {
+                Ok(cmd) => Some(cmd),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(cmd) => Some(cmd),
+                Err(_) => break,
+            }
+        };
+
+        if session.as_ref().is_some_and(|s| s.player.empty()) {
+            session = None;
         }
-    };
-    let player: Option<Player> = handle.as_ref().map(|h| Player::connect_new(h.mixer()));
-    while let Ok(cmd) = rx.recv() {
-        let (Some(handle), Some(player)) = (&handle, &player) else { continue; };
-        let _ = handle;
-        match cmd {
-            Command::Play(bytes, volume) => {
+
+        match next {
+            Some(Command::Play(bytes, volume)) => {
+                if session.is_none() {
+                    let mut handle = match DeviceSinkBuilder::open_default_sink() {
+                        Ok(handle) => handle,
+                        Err(e) => {
+                            tracing::warn!(%e, "no default audio output device");
+                            continue;
+                        }
+                    };
+                    // Avoid logging a message every time a short utterance
+                    // closes its sink.
+                    handle.log_on_drop(false);
+                    let player = Player::connect_new(handle.mixer());
+                    session = Some(AudioSession { player, _sink: handle });
+                }
                 let decoder = match Decoder::try_from(Cursor::new(bytes)) {
                     Ok(decoder) => decoder,
                     Err(e) => {
@@ -65,12 +99,18 @@ fn audio_thread(rx: mpsc::Receiver<Command>) {
                         continue;
                     }
                 };
-                player.clear();
-                player.set_volume(volume.clamp(0.0, 1.0));
-                player.append(decoder);
-                player.play();
+                let Some(session) = session.as_ref() else { continue; };
+                session.player.clear();
+                session.player.set_volume(volume.clamp(0.0, 1.0));
+                session.player.append(decoder);
+                session.player.play();
             }
-            Command::Stop => player.clear(),
+            Some(Command::Stop) => {
+                // Drop the player and sink together to terminate playback and
+                // release the OS audio stream immediately.
+                session = None;
+            }
+            None => {}
         }
     }
 }

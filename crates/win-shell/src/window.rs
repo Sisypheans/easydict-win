@@ -8,30 +8,33 @@
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, CreatePen, CreateRoundRectRgn, DeleteObject, EndPaint, GetStockObject,
-    HBRUSH, HDC, HOLLOW_BRUSH, InvalidateRect, PAINTSTRUCT, RoundRect, ScreenToClient, SelectObject,
-    SetBkColor, SetTextColor, SetWindowRgn,
+    BeginPaint, CreatePen, CreateRoundRectRgn, DeleteObject, EndPaint, GetMonitorInfoW,
+    GetStockObject, HBRUSH, HDC, HOLLOW_BRUSH, InvalidateRect, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MonitorFromPoint, PAINTSTRUCT, RoundRect, ScreenToClient,
+    SelectObject, SetBkColor, SetTextColor, SetWindowRgn,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
-    TrackMouseEvent,
+    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use crate::auto_hide::{AutoHideConditions, AutoHideDecision, AutoHideProbe, AutoHideState};
+use crate::screen;
+use crate::window_role::WindowRole;
+use crate::window_state::WindowPresentation;
 use crate::{Error, EventSink, Point, Result, ShellEvent, Theme, TopbarAction};
 
 const GWLP_USERDATA: i32 = -21;
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 const DWMWCP_ROUNDSMALL: u32 = 2;
-const TPM_WORKAREA: u32 = 0x0001_0000;
 const POPUP_CLASS: &str = "EasyDictWinPopup";
 const HOST_CLASS: &str = "EasyDictWinHost";
 
@@ -114,7 +117,7 @@ fn invalidate_topbar_of(st: &ShellState) {
 fn invalidate_topbar_action(st: &ShellState, action: crate::topbar::BarAction) {
     let mut cr: RECT = unsafe { std::mem::zeroed() };
     if unsafe { GetClientRect(st.popup, &mut cr) } == 0 { return; }
-    let rect = crate::topbar::button_rect(action, cr.right - cr.left, st.dpi, st.main_mode);
+    let rect = crate::topbar::button_rect(action, cr.right - cr.left, st.dpi, st.role());
     let pad = 1;
     let r = RECT {
         left: rect.0 - pad,
@@ -130,7 +133,7 @@ fn invalidate_topbar_action(st: &ShellState, action: crate::topbar::BarAction) {
 fn update_topbar_hover(st: &mut ShellState, x: i32, y: i32) {
     let mut cr: RECT = unsafe { std::mem::zeroed() };
     if unsafe { GetClientRect(st.popup, &mut cr) } == 0 { return; }
-    let hovered = crate::topbar::action_at(x, y, cr.right - cr.left, st.dpi, st.main_mode);
+    let hovered = crate::topbar::action_at(x, y, cr.right - cr.left, st.dpi, st.role());
     if st.hovered_action != hovered {
         let old = st.hovered_action;
         st.hovered_action = hovered;
@@ -154,25 +157,13 @@ pub(crate) struct ShellState {
     pub(crate) interactive: bool,
     /// Pin toggled from the top bar; a pinned popup never auto-hides.
     pub(crate) pinned: bool,
-    /// `TME_LEAVE` is a one-shot request, so track whether it is armed.
-    pub(crate) mouse_tracking: bool,
     /// Top-bar button currently under the cursor (iced `Status::Hovered`).
     pub(crate) hovered_action: Option<crate::topbar::BarAction>,
-    /// True once the pointer has entered the popup after it was shown
-    /// (GoldenDict-ng's `mouseEnteredOnce`).
-    pub(crate) pointer_entered: bool,
-    /// Deadline of the one-shot hide timer; `None` means no countdown.
-    /// The Win32 timer polls cursor geometry and cancels it on re-entry.
-    pub(crate) hide_deadline: Option<Instant>,
     pub(crate) previous_foreground: HWND,
-    pub(crate) popup_size: (i32, i32),
-    /// Encoded quick-popup size while the window is temporarily in main mode.
-    pub(crate) quick_size: (i32, i32),
-    /// Main lookup window size (client pixels).
-    pub(crate) main_size: (i32, i32),
-    /// True while the shared window is styled/behaving as the normal main
-    /// lookup window (no auto-hide, taskbar button, own foreground window).
-    pub(crate) main_mode: bool,
+    /// Active role (quick popup vs main window) and each role's client size.
+    presentation: WindowPresentation,
+    /// GoldenDict-ng-compatible leave/proximity/grace state machine.
+    auto_hide: AutoHideState,
     pub(crate) favorite: bool,
     pub(crate) dpi: u32,
     pub(crate) theme: Theme,
@@ -273,6 +264,23 @@ fn ensure_edit_brush(st: &mut ShellState) {
 impl ShellState {
     pub(crate) fn emit(&mut self, event: ShellEvent) {
         self.sink.on_event(event);
+    }
+
+    fn role(&self) -> WindowRole {
+        self.presentation.role()
+    }
+
+    fn client_size(&self) -> (i32, i32) {
+        self.presentation.client_size()
+    }
+
+    fn auto_hide_conditions(&self) -> AutoHideConditions {
+        AutoHideConditions::new(
+            self.popup_visible,
+            self.role(),
+            self.pinned,
+            self.in_size_move,
+        )
     }
 }
 
@@ -376,15 +384,10 @@ impl Windows {
             popup_visible: false,
             interactive: false,
             pinned: false,
-            mouse_tracking: false,
             hovered_action: None,
-            pointer_entered: false,
-            hide_deadline: None,
             previous_foreground: ptr::null_mut(),
-            popup_size: (w, h),
-            quick_size: (w, h),
-            main_size: (mw, mh),
-            main_mode: false,
+            presentation: WindowPresentation::new((w, h), (mw, mh)),
+            auto_hide: AutoHideState::default(),
             favorite: false,
             dpi,
             theme: Theme::Light,
@@ -407,41 +410,79 @@ impl Windows {
         unsafe { &mut *self.state }
     }
 
+    pub(crate) fn role(&self) -> WindowRole {
+        self.state().role()
+    }
+
+    pub(crate) fn client_size(&self) -> (i32, i32) {
+        self.state().client_size()
+    }
+
+    pub(crate) fn auto_hide_deadline(&self) -> Option<Instant> {
+        self.state().auto_hide.deadline()
+    }
+
+    pub(crate) fn auto_hide_poll_active(&self) -> bool {
+        self.state().auto_hide_conditions().allows_auto_hide()
+    }
+
+    /// Run one cursor poll. Returns true only when the popup should hide.
+    pub(crate) fn poll_auto_hide(&mut self) -> bool {
+        let st = self.state();
+        let conditions = st.auto_hide_conditions();
+        if !conditions.allows_auto_hide() {
+            return false;
+        }
+        let probe = AutoHideProbe::for_window(st.popup);
+        matches!(
+            st.auto_hide.check(Instant::now(), conditions, probe),
+            AutoHideDecision::Hide
+        )
+    }
+
+    pub(crate) fn clear_expired_auto_hide(&mut self) {
+        self.state().auto_hide.clear_expired(Instant::now());
+    }
+
     /// Show the quick lookup popup near `anchor` without taking foreground focus.
     pub(crate) fn show_popup(&mut self, anchor: Point) {
-        if self.state().main_mode {
+        if self.state().role().is_main() {
             // Leaving the main window: remember its size, restore the
-            // quick popup's topmost/no-activate tool-window styles.
+            // quick popup's topmost/no-activate tool-window styles. The Shell
+            // only updates a taskbar button when the style change happens while
+            // the window is hidden, so hide first and let the later
+            // SetWindowPos(SHOWWINDOW) reveal the popup in its new role.
             let quick;
+            let was_visible = self.state().popup_visible;
             {
                 let st = self.state();
-                st.main_size = st.popup_size;
-                quick = st.quick_size;
+                quick = st.presentation.switch_to(WindowRole::Quick);
                 unsafe {
-                    let ex = GetWindowLongPtrW(st.popup, GWL_EXSTYLE) as u32;
-                    let clear = WS_EX_APPWINDOW | if st.pinned { 0 } else { WS_EX_TOPMOST };
-                    let ex = (ex & !clear) | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-                    SetWindowLongPtrW(st.popup, GWL_EXSTYLE, ex as isize);
+                    if was_visible { ShowWindow(st.popup, SW_HIDE); }
+                    apply_role_ex_style(st.popup, WindowRole::Quick, st.pinned);
                 }
-                st.main_mode = false;
+                // A fresh quick popup always starts non-interactive with
+                // WS_EX_NOACTIVATE; the first click re-enters interactive mode.
+                st.interactive = false;
                 st.hovered_action = None;
             }
             self.apply_client_size(quick.0, quick.1);
         }
-        let main_mode = self.state().main_mode;
+        let role = self.state().role();
         let (client_w, _client_h) = self.current_client_size();
-        crate::search_box::layout(client_w, self.state().dpi, main_mode, 0);
+        crate::search_box::layout(client_w, self.state().dpi, role, 0);
         if !self.state().popup_visible {
             self.state().previous_foreground = unsafe { GetForegroundWindow() };
         }
         // popup_position and SetWindowPos work in window-rect coordinates,
-        // while popup_size tracks the client rect. Use the real window rect so
-        // showing the popup cannot shrink it by the WS_THICKFRAME borders.
+        // while presentation.client_size tracks the client rect. Use the real
+        // window rect so showing the popup cannot shrink it by the
+        // WS_THICKFRAME borders.
         let mut wr: RECT = unsafe { std::mem::zeroed() };
         let window_size = if unsafe { GetWindowRect(self.popup, &mut wr) } != 0 {
             (wr.right - wr.left, wr.bottom - wr.top)
         } else {
-            self.state().popup_size
+            self.client_size()
         };
         let rect = popup_position(anchor, window_size);
         let pinned = self.state().pinned;
@@ -482,9 +523,7 @@ impl Windows {
         // GoldenDict-ng resets mouseEnteredOnce and starts polling only when
         // the popup is freshly shown; a stale WM_MOUSELEAVE from the previous
         // showing must not hide the new one.
-        state.mouse_tracking = false;
-        state.pointer_entered = false;
-        state.hide_deadline = None;
+        state.auto_hide.reset();
         state.hovered_action = None;
         state.emit(ShellEvent::Shown { anchor });
     }
@@ -498,51 +537,56 @@ impl Windows {
         let mut pending_main_size = None;
         {
             let st = self.state();
-            was_main_mode = st.main_mode;
+            was_main_mode = st.role().is_main();
             pinned = st.pinned;
-            if !st.main_mode {
-                st.quick_size = st.popup_size;
-                let main = st.main_size;
-                pending_main_size = Some(main);
+            if !was_main_mode {
+                pending_main_size = Some(st.presentation.switch_to(WindowRole::Main));
+                let was_visible = st.popup_visible;
                 unsafe {
-                    let ex = GetWindowLongPtrW(st.popup, GWL_EXSTYLE) as u32;
-                    let ex = (ex & !(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE))
-                        | WS_EX_APPWINDOW;
-                    SetWindowLongPtrW(st.popup, GWL_EXSTYLE, ex as isize);
+                    // Adding/removing WS_EX_APPWINDOW/WS_EX_TOOLWINDOW while
+                    // visible leaves the Shell taskbar button stale unless the
+                    // window is hidden across the style change.
+                    if was_visible { ShowWindow(st.popup, SW_HIDE); }
+                    apply_role_ex_style(st.popup, WindowRole::Main, pinned);
                 }
-                st.main_mode = true;
                 st.hovered_action = None;
             }
         }
         let (width, dpi) = {
             let st = self.state();
-            (st.popup_size.0, st.dpi)
+            (st.client_size().0, st.dpi)
         };
-        crate::search_box::layout(width, dpi, true, 0);
+        crate::search_box::layout(width, dpi, WindowRole::Main, 0);
         if let Some(main) = pending_main_size {
             self.apply_client_size(main.0, main.1);
         }
         if !was_main_mode {
-            // Center on the primary work area the first time; later shows keep
-            // whatever position/size the user left the main window at.
+            // First show centers on the work area of the monitor where the
+            // trigger occurred (cursor monitor), not always the primary one.
             let mut wr: RECT = unsafe { std::mem::zeroed() };
             unsafe { GetWindowRect(self.popup, &mut wr) };
             let win_w = wr.right - wr.left;
             let win_h = wr.bottom - wr.top;
-            let mut work: RECT = unsafe { std::mem::zeroed() };
-            unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut _ as *mut c_void, 0) };
-            let x = work.left + ((work.right - work.left - win_w) / 2).max(0);
-            let y = work.top + ((work.bottom - work.top - win_h) / 2).max(0);
-            unsafe {
-                SetWindowPos(
-                    self.popup,
-                    HWND_TOP,
-                    x,
-                    y,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_SHOWWINDOW,
-                );
+            let mut cursor = POINT { x: 0, y: 0 };
+            unsafe { GetCursorPos(&mut cursor) };
+            if let Some(work) = monitor_work_area_for_point(cursor) {
+                let x = work.left + ((work.right - work.left - win_w) / 2).max(0);
+                let y = work.top + ((work.bottom - work.top - win_h) / 2).max(0);
+                unsafe {
+                    SetWindowPos(
+                        self.popup,
+                        HWND_TOP,
+                        x,
+                        y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_SHOWWINDOW,
+                    );
+                }
+            } else {
+                unsafe {
+                    SetWindowPos(self.popup, HWND_TOP, 0, 0, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
+                }
             }
         } else if unsafe { IsIconic(self.popup) } != 0 {
             unsafe { ShowWindow(self.popup, SW_RESTORE) };
@@ -557,10 +601,8 @@ impl Windows {
         let st = self.state();
         st.popup_visible = true;
         st.interactive = true;
-        st.mouse_tracking = false;
+        st.auto_hide.reset();
         st.hovered_action = None;
-        st.pointer_entered = false;
-        st.hide_deadline = None;
         st.emit(ShellEvent::MainShown);
         crate::search_box::focus();
     }
@@ -574,11 +616,11 @@ impl Windows {
     /// Main hotkey toggle: hide when the main window is already foreground,
     /// restore when minimized, otherwise show/raise it (PowerToys Run style).
     pub(crate) fn toggle_main(&mut self) {
-        let (visible, main_mode, popup) = {
+        let (visible, role, popup) = {
             let st = self.state();
-            (st.popup_visible, st.main_mode, st.popup)
+            (st.popup_visible, st.role(), st.popup)
         };
-        if visible && main_mode {
+        if visible && role.is_main() {
             if unsafe { IsIconic(popup) } != 0 {
                 self.show_main();
                 return;
@@ -615,8 +657,8 @@ impl Windows {
     /// Set the main-window client size from persisted settings.
     pub(crate) fn set_main_size(&mut self, width: i32, height: i32) {
         if width <= 0 || height <= 0 { return; }
-        self.state().main_size = (width, height);
-        if self.state().main_mode {
+        self.state().presentation.store_role_size(WindowRole::Main, (width, height));
+        if self.state().role().is_main() {
             self.apply_client_size(width, height);
         }
     }
@@ -626,7 +668,7 @@ impl Windows {
     pub(crate) fn set_pinned(&mut self, pinned: bool) {
         let st = self.state();
         st.pinned = pinned;
-        if pinned { st.hide_deadline = None; }
+        if pinned { st.auto_hide.cancel_countdown(); }
         set_topmost(st.popup, pinned);
     }
 
@@ -666,7 +708,7 @@ impl Windows {
         if !state.popup_visible {
             return;
         }
-        let was_main = state.main_mode;
+        let was_main = state.role().is_main();
         let was_pinned = state.pinned;
         state.pinned = false;
         unsafe {
@@ -684,10 +726,8 @@ impl Windows {
         state.popup_visible = false;
         crate::suggest::hide();
         crate::search_box::reset_focus();
-        state.mouse_tracking = false;
+        state.auto_hide.reset();
         state.hovered_action = None;
-        state.pointer_entered = false;
-        state.hide_deadline = None;
         state.emit(ShellEvent::Hidden);
     }
 
@@ -701,6 +741,10 @@ impl Windows {
         unsafe {
             let ex = GetWindowLongPtrW(state.popup, GWL_EXSTYLE) as u32;
             SetWindowLongPtrW(state.popup, GWL_EXSTYLE, (ex & !WS_EX_NOACTIVATE) as isize);
+            SetWindowPos(
+                state.popup, ptr::null_mut(), 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
             SetForegroundWindow(state.popup);
         }
         state.interactive = true;
@@ -765,6 +809,15 @@ fn register_class(instance: HINSTANCE, name: &str, proc: WNDPROC) -> Result<()> 
 
 /// Outer window corner radius (DIP), matching design C's rounded frame.
 const WINDOW_RADIUS_DIP: i32 = 10;
+/// Thickness of the GDI-painted outer border in physical pixels. Exposed to
+/// the app so the embedded Ultralight child window is inset by exactly this
+/// strip; otherwise WS_CLIPCHILDREN clips the parent's border away under the
+/// child and only the top-bar portion of the frame remains visible.
+const WINDOW_BORDER_PX: i32 = 1;
+
+pub fn window_border_px() -> i32 {
+    WINDOW_BORDER_PX
+}
 
 fn window_radius_px(dpi: u32) -> i32 {
     crate::dpi::scale_size((WINDOW_RADIUS_DIP, WINDOW_RADIUS_DIP), dpi).1.max(1)
@@ -799,7 +852,7 @@ unsafe fn paint_window_border(hdc: HDC, w: i32, h: i32, dpi: u32, theme: Theme) 
     // COLORREF is 0x00BBGGRR.
     let color = if theme.is_dark() { 0x004C_3A2E } else { 0x00F0_E4D9 };
     unsafe {
-        let pen = CreatePen(0, 1, color);
+        let pen = CreatePen(0, WINDOW_BORDER_PX, color);
         if pen.is_null() { return; }
         let old_pen = SelectObject(hdc, pen);
         let old_brush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
@@ -829,6 +882,35 @@ unsafe fn set_round_corners(hwnd: HWND) {
     apply_window_region(hwnd, crate::dpi::for_window(hwnd));
 }
 
+/// Switch the shared window's extended styles for the target role. The
+/// window must already be hidden when the role changes so the Shell taskbar
+/// button is recreated correctly by the next `ShowWindow`.
+unsafe fn apply_role_ex_style(hwnd: HWND, role: WindowRole, pinned: bool) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let ex = match role {
+            WindowRole::Quick => {
+                let clear = WS_EX_APPWINDOW | if pinned { 0 } else { WS_EX_TOPMOST };
+                (ex & !clear) | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+            }
+            WindowRole::Main => {
+                (ex & !(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE))
+                    | WS_EX_APPWINDOW
+            }
+        };
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
+        SetWindowPos(
+            hwnd,
+            ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
 fn restore_no_activate(hwnd: HWND) {
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
@@ -852,32 +934,48 @@ fn set_topmost(hwnd: HWND, topmost: bool) {
     }
 }
 
-/// Clip the popup into the work area of the monitor containing the cursor.
-/// Uses `CalculatePopupWindowPosition(TPM_WORKAREA)` rather than hard-coded
-/// screen edges: Windows 11 26H2 allows the taskbar on any edge.
-fn popup_position(anchor: Point, size: (i32, i32)) -> RECT {
-    let mut out = RECT { left: anchor.x, top: anchor.y, right: anchor.x + size.0, bottom: anchor.y + size.1 };
-    let point = POINT { x: anchor.x, y: anchor.y };
-    let sz = SIZE { cx: size.0, cy: size.1 };
-    let mut work: RECT = unsafe { std::mem::zeroed() };
+/// Return the work area of the monitor nearest to `point`. Using
+/// MonitorFromPoint/GetMonitorInfo avoids SM_CXSCREEN/SPI_GETWORKAREA, which
+/// always describe the primary monitor.
+fn monitor_work_area_for_point(point: POINT) -> Option<RECT> {
     unsafe {
-        if SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut c_void, 0) == 0 {
-            return out;
+        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_null() { return None; }
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut info) != 0 {
+            Some(info.rcWork)
+        } else {
+            None
         }
-        let _ = CalculatePopupWindowPosition(
-            &point,
-            &sz,
-            TPM_WORKAREA | TPM_LEFTALIGN | TPM_TOPALIGN,
-            &work,
-            &mut out,
-        );
+    }
+}
+
+/// Place the popup at the anchor (cursor) and clamp it into the work area of
+/// the monitor containing the anchor. `CalculatePopupWindowPosition`'s fourth
+/// parameter is an exclude rectangle, not a work area; passing the work area
+/// there excluded the whole screen. TPM_WORKAREA already uses the monitor of
+/// the anchor point, so clamping explicitly against GetMonitorInfo(rcWork)
+/// handles multi-monitor and any-edge taskbars without the misuse.
+fn popup_position(anchor: Point, size: (i32, i32)) -> RECT {
+    let mut out = RECT {
+        left: anchor.x,
+        top: anchor.y,
+        right: anchor.x + size.0,
+        bottom: anchor.y + size.1,
+    };
+    let point = POINT { x: anchor.x, y: anchor.y };
+    if let Some(work) = monitor_work_area_for_point(point) {
+        let max_x = (work.right - size.0).max(work.left);
+        let max_y = (work.bottom - size.1).max(work.top);
+        out.left = anchor.x.clamp(work.left, max_x);
+        out.top = anchor.y.clamp(work.top, max_y);
+        out.right = out.left + size.0;
+        out.bottom = out.top + size.1;
     }
     out
 }
 
-const TPM_LEFTALIGN: u32 = 0x0000;
-const TPM_TOPALIGN: u32 = 0x0000;
-const SPI_GETWORKAREA: u32 = 0x0030;
 const GWL_EXSTYLE: i32 = -20;
 const CS_HREDRAW: u32 = 0x0002;
 const CS_VREDRAW: u32 = 0x0001;
@@ -927,8 +1025,7 @@ fn sync_from_wndproc(st: &mut ShellState) {
     let mut rect: RECT = unsafe { std::mem::zeroed() };
     if unsafe { GetClientRect(st.popup, &mut rect) } == 0 { return; }
     let size = (rect.right - rect.left, rect.bottom - rect.top);
-    if st.popup_size == size { return; }
-    st.popup_size = size;
+    if !st.presentation.set_client_size(size) { return; }
     st.emit(ShellEvent::Resized {
         width: size.0.max(0) as u32,
         height: size.1.max(0) as u32,
@@ -975,7 +1072,7 @@ fn hit_test(hwnd: HWND, st: &mut ShellState, lparam: isize) -> LRESULT {
     if unsafe { GetClientRect(hwnd, &mut rect) } == 0 { return HTCLIENT; }
     let bar = crate::topbar::bar_height(st.dpi);
     if p.y >= 0 && p.y < bar && p.x >= 0 && p.x < rect.right
-        && crate::topbar::action_at(p.x, p.y, rect.right, st.dpi, st.main_mode).is_none()
+        && crate::topbar::action_at(p.x, p.y, rect.right, st.dpi, st.role()).is_none()
     {
         return HTCAPTION;
     }
@@ -990,14 +1087,8 @@ pub(crate) fn wide(s: &str) -> Vec<u16> {
 
 /// GET_X_LPARAM / GET_Y_LPARAM packed into a WPARAM-compatible value.
 pub(crate) fn packed_cursor() -> usize {
-    let p = cursor_point();
+    let p = screen::cursor_point();
     ((p.y as i16 as u16 as usize) << 16) | (p.x as i16 as u16 as usize)
-}
-
-pub(crate) fn cursor_point() -> crate::Point {
-    let mut p: POINT = unsafe { std::mem::zeroed() };
-    unsafe { GetCursorPos(&mut p) };
-    crate::Point { x: p.x, y: p.y }
 }
 
 unsafe extern "system" fn host_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -1206,10 +1297,10 @@ unsafe fn popup_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         }
         WM_MOUSELEAVE => {
             // TME_LEAVE is one-shot: re-arm on the next WM_MOUSEMOVE.
-            st.mouse_tracking = false;
+            st.auto_hide.set_mouse_tracking(false);
             clear_topbar_hover(st);
             st.emit(ShellEvent::Mouse { msg, wparam: 0, lparam: 0 });
-            if !st.main_mode {
+            if st.role().auto_hides() {
                 // GoldenDict-ng's leaveEvent never hides directly: combo boxes
                 // and window moves generate spurious leave events, so it checks
                 // the cursor coordinates and mouse buttons, then starts a
@@ -1238,7 +1329,7 @@ unsafe fn popup_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             }
             let mut cr: RECT = unsafe { std::mem::zeroed() };
             unsafe { GetClientRect(hwnd, &mut cr) };
-            crate::search_box::layout(cr.right - cr.left, dpi, st.main_mode, 0);
+            crate::search_box::layout(cr.right - cr.left, dpi, st.role(), 0);
             sync_from_wndproc(st);
             st.emit(ShellEvent::DpiChanged { dpi });
             0
@@ -1254,7 +1345,7 @@ unsafe fn popup_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             unsafe { GetClientRect(hwnd, &mut cr) };
             let client_w = cr.right - cr.left;
             apply_window_region(hwnd, st.dpi);
-            crate::search_box::layout(client_w, st.dpi, st.main_mode, 0);
+            crate::search_box::layout(client_w, st.dpi, st.role(), 0);
             clear_topbar_hover(st);
             sync_from_wndproc(st);
             unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
@@ -1274,18 +1365,18 @@ unsafe fn popup_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         }
         WM_ENTERSIZEMOVE => {
             st.in_size_move = true;
-            st.hide_deadline = None;
+            st.auto_hide.cancel_countdown();
             0
         }
         WM_EXITSIZEMOVE => {
             st.in_size_move = false;
-            st.hide_deadline = None;
+            st.auto_hide.cancel_countdown();
             // The pointer is commonly still on the sizing border just outside
             // the client rect after release. Treat the resize like a fresh
             // show so the 60 px proximity rule applies instead of immediately
             // starting the 400 ms hide countdown.
-            if !st.main_mode {
-                st.pointer_entered = false;
+            if st.role().auto_hides() {
+                st.auto_hide.reset_proximity();
             }
             st.emit(ShellEvent::SizeCommitted);
             0
@@ -1294,7 +1385,7 @@ unsafe fn popup_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             let info = unsafe { &mut *(lparam as *mut MinMaxInfo) };
             // Main mode keeps room for title + six actions + three window
             // controls so resizing cannot clip the action cluster.
-            let min_w = if st.main_mode { 560 } else { 420 };
+            let min_w = st.role().min_track_width_dip();
             let (w, h) = crate::dpi::scale_size((min_w, 260), st.dpi);
             info.pt_min_track_size.x = w;
             info.pt_min_track_size.y = h;
@@ -1328,7 +1419,7 @@ unsafe fn popup_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     st.theme,
                     st.pinned,
                     st.favorite,
-                    st.main_mode,
+                    st.role(),
                     unsafe { IsZoomed(hwnd) != 0 },
                     st.hovered_action,
                 );
@@ -1336,7 +1427,7 @@ unsafe fn popup_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             // Frameless client: draw the 1 DIP outer border last so it sits over
             // both the native surfaces and the embedded dictionary viewport.
             let maximized = unsafe { IsZoomed(hwnd) != 0 };
-            if !maximized && st.main_mode {
+            if !maximized {
                 paint_window_border(hdc, rect.right - rect.left, rect.bottom - rect.top, dpi, st.theme);
             }
             unsafe { EndPaint(hwnd, &ps) };
@@ -1376,78 +1467,31 @@ pub(crate) const WM_APP_SHELL_ACTION: u32 = 0x8000 + 5;
 pub(crate) const ACTION_HIDE: usize = 1;
 pub(crate) const ACTION_CLICK: usize = 2;
 
-/// GoldenDict-ng's hideTimer interval (scanpopup.cc): a one-shot 400 ms
-/// countdown, cancelled whenever the pointer is back inside the popup.
-pub(crate) const HIDE_GRACE: Duration = Duration::from_millis(400);
-/// Before the pointer has entered once, GoldenDict-ng allows a 60 px
-/// proximity band around the frame and only hides when it is farther away.
-pub(crate) const HIDE_PROXIMITY: i32 = 60;
-
-/// Client rect in screen coordinates: Qt's `geometry()` equivalent, so the
-/// WS_THICKFRAME non-client border is not treated as part of the popup.
-pub(crate) fn client_rect_on_screen(hwnd: HWND) -> Option<RECT> {
-    let mut rect: RECT = unsafe { std::mem::zeroed() };
-    if unsafe { GetClientRect(hwnd, &mut rect) } == 0 { return None; }
-    let mut origin = POINT { x: 0, y: 0 };
-    if unsafe { ClientToScreen(hwnd, &mut origin) } == 0 { return None; }
-    Some(RECT {
-        left: origin.x,
-        top: origin.y,
-        right: origin.x + (rect.right - rect.left),
-        bottom: origin.y + (rect.bottom - rect.top),
-    })
-}
-
-pub(crate) fn frame_rect_on_screen(hwnd: HWND) -> Option<RECT> {
-    let mut rect: RECT = unsafe { std::mem::zeroed() };
-    if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 { return None; }
-    Some(rect)
-}
-
-pub(crate) fn cursor_in_rect(p: Point, rect: &RECT) -> bool {
-    p.x >= rect.left && p.x < rect.right && p.y >= rect.top && p.y < rect.bottom
-}
-
-/// `QApplication::mouseButtons() == Qt::NoButton` equivalent: a drag or
-/// resize in progress must never be interrupted by the hide countdown.
-pub(crate) fn mouse_button_down() -> bool {
-    const VK_LBUTTON: i32 = 0x01;
-    const VK_RBUTTON: i32 = 0x02;
-    const VK_MBUTTON: i32 = 0x04;
-    unsafe {
-        [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
-            .iter()
-            .any(|&vk| (GetAsyncKeyState(vk) as u16 & 0x8000) != 0)
-    }
-}
-
 /// GoldenDict-ng's `leaveEvent`: start the one-shot hide timer only when
 /// unpinned, no mouse buttons are held, and the cursor really is outside.
 fn arm_hide_timer(hwnd: HWND, st: &mut ShellState) {
-    if !st.popup_visible || st.pinned || st.main_mode || st.in_size_move { return; }
-    if mouse_button_down() { st.hide_deadline = None; return; }
-    // The popup uses a native WS_THICKFRAME resize border. Resting on that
-    // border is still inside the visible window, so only arm the countdown
-    // after the cursor leaves the whole window rect.
-    let Some(rect) = frame_rect_on_screen(hwnd) else { return; };
-    if cursor_in_rect(cursor_point(), &rect) { st.hide_deadline = None; return; }
-    if st.hide_deadline.is_none() {
-        st.hide_deadline = Some(Instant::now() + HIDE_GRACE);
+    let conditions = st.auto_hide_conditions();
+    if !conditions.allows_auto_hide() {
+        return;
     }
+    let probe = AutoHideProbe::for_window(hwnd);
+    st.auto_hide.arm_on_leave(Instant::now(), conditions, probe);
 }
 
 /// Ask Windows for a one-shot `WM_MOUSELEAVE`. Called only from
 /// `WM_MOUSEMOVE`, so a popup that appears away from the pointer stays visible
 /// until the pointer has actually entered it once.
 fn track_mouse_leave(hwnd: HWND, st: &mut ShellState) {
-    st.pointer_entered = true;
-    if st.mouse_tracking { return; }
+    st.auto_hide.mark_pointer_entered();
+    if st.auto_hide.mouse_tracking() {
+        return;
+    }
     let mut tme: TRACKMOUSEEVENT = unsafe { std::mem::zeroed() };
     tme.cbSize = std::mem::size_of::<TRACKMOUSEEVENT>() as u32;
     tme.dwFlags = TME_LEAVE;
     tme.hwndTrack = hwnd;
     if unsafe { TrackMouseEvent(&mut tme) } != 0 {
-        st.mouse_tracking = true;
+        st.auto_hide.set_mouse_tracking(true);
     }
 }
 
@@ -1457,10 +1501,10 @@ fn post_action(host: HWND, action: usize, data: isize) {
 
 /// Top-bar button identifiers, used by `TopbarAction`.
 pub(crate) fn action_from_point(
-    x: i32, y: i32, width: i32, dpi: u32, main_mode: bool,
+    x: i32, y: i32, width: i32, dpi: u32, role: WindowRole,
 ) -> Option<TopbarAction> {
     use crate::topbar::BarAction;
-    let action = crate::topbar::action_at(x, y, width, dpi, main_mode)?;
+    let action = crate::topbar::action_at(x, y, width, dpi, role)?;
     Some(match action {
         BarAction::HistoryBack => TopbarAction::HistoryBack,
         BarAction::HistoryForward => TopbarAction::HistoryForward,

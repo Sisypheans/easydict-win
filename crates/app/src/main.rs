@@ -150,10 +150,9 @@ enum QueryRequest {
     Suggest { id: u64, text: String },
     SentencePicks { id: u64, text: String, inline: bool },
     Rebuild { set: Arc<dict_core::DictionarySet>, titles: Vec<(u32, String)> },
-    /// Re-open Sudachi after a download / active-tier switch / deletion.
+    /// Invalidate the cached Sudachi tokenizer; the next kana lookup/lemma
+    /// request reloads it lazily on demand.
     ReloadTokenizer,
-    /// Background Sudachi load result; only the latest reload sequence applies.
-    TokenizerReady { seq: u64, tokenizer: Option<Arc<jp_tokenizer::JpTokenizer>> },
 }
 
 #[derive(Debug)]
@@ -319,6 +318,10 @@ fn topbar_height(dpi: u32) -> i32 {
 
 /// Returns `(width, height, scale, top, left)` for the Ultralight viewport.
 /// In the main window the left inset is the self-drawn sidebar plus splitter.
+/// The right/bottom edges and the quick popup's left edge are inset by the
+/// outer border thickness: the embedded renderer is a WS_CHILD window and the
+/// parent has WS_CLIPCHILDREN, so a child reaching the client edge would clip
+/// the parent-painted outer frame away.
 fn view_metrics(
     config: &storage::Config, dpi: u32, client: (u32, u32), main_mode: bool,
 ) -> (u32, u32, f64, i32, i32) {
@@ -326,14 +329,15 @@ fn view_metrics(
     let dpi_scale = dpi.max(48) as f64 / 96.0;
     let scale = (dpi_scale * zoom).max(0.5);
     let top = topbar_height(dpi);
+    let border = win_shell::window_border_px();
     let left = if main_mode {
         win_shell::sidebar_width_px(config.main_sidebar_width, dpi)
             + win_shell::splitter_width_px(dpi)
     } else {
-        0
+        border
     };
-    let width = (client.0 as i32 - left).max(1) as u32;
-    let height = (client.1 as i32 - top).max(1) as u32;
+    let width = (client.0 as i32 - left - border).max(1) as u32;
+    let height = (client.1 as i32 - top - border).max(1) as u32;
     (width, height, scale, top, left)
 }
 
@@ -391,6 +395,9 @@ struct AppSink {
     anki_client: extras::anki::Client,
     current_word: String,
     current_sections: Vec<Section>,
+    /// True after hiding released the last displayed result; the next show
+    /// re-runs the lookup for `current_word` instead of keeping HTML in RAM.
+    result_released: bool,
     online_text: Option<String>,
     /// Display name of the engine that produced `online_text`; drawn as the
     /// section header bar just like a dictionary title on Android.
@@ -596,6 +603,7 @@ impl AppSink {
         self.online_text = None;
         self.online_engine = None;
         self.online_phase = OnlinePhase::Idle;
+        self.result_released = false;
         self.native_scroll = 0;
         self.native_link_rect = None;
         self.native_scissors_rect = None;
@@ -638,6 +646,7 @@ impl AppSink {
             self.render_current();
             return;
         }
+        self.result_released = false;
         self.reset_inline_tokens();
         self.next_id += 1;
         self.latest_id = self.next_id;
@@ -645,6 +654,61 @@ impl AppSink {
         let _ = self.query_tx.send(QueryRequest::Lookup {
             id: self.next_id, text, active_dict: self.active_dict, replay: true,
         });
+    }
+
+    /// Release the last displayed dictionary/online result when the window
+    /// is hidden. Only the tiny `current_word` string is kept so opening the
+    /// window again can replay the lookup with `replay: true`.
+    fn release_last_result(&mut self) {
+        self.current_sections = Vec::new();
+        self.online_text = None;
+        self.online_engine = None;
+        self.online_phase = OnlinePhase::Idle;
+        self.picker = None;
+        self.synthetic_suggest.clear();
+        self.pending_anki_context = None;
+        self.inline_edit = None;
+        self.native_edit_icon_rect = None;
+        self.inline_token_word = None;
+        self.inline_tokens.clear();
+        self.inline_token_loading = false;
+        self.inline_token_need_sudachi = false;
+        self.native_token_hover = None;
+        self.native_token_rects.clear();
+        self.native_scroll = 0;
+        self.native_link_rect = None;
+        self.native_scissors_rect = None;
+        self.result_released = !self.current_word.trim().is_empty();
+    }
+
+    /// Restore a previously released result by replaying the lookup without
+    /// recording history or auto-pronouncing. If there is no word, repaint the
+    /// normal empty/start page.
+    fn restore_released_result(&mut self) {
+        if !self.result_released {
+            self.render_current();
+            return;
+        }
+        self.result_released = false;
+        self.discard_inline_edit();
+        self.reset_inline_tokens();
+        self.picker = None;
+        self.current_sections = Vec::new();
+        self.online_text = None;
+        self.online_engine = None;
+        self.pending_anki_context = None;
+        let word = self.current_word.clone();
+        if !word.trim().is_empty() && self.has_enabled_dicts() {
+            self.online_phase = OnlinePhase::Loading;
+            self.next_id += 1;
+            self.latest_id = self.next_id;
+            let _ = self.query_tx.send(QueryRequest::Lookup {
+                id: self.next_id, text: word, active_dict: self.active_dict, replay: true,
+            });
+        } else {
+            self.online_phase = OnlinePhase::Idle;
+        }
+        self.render_current();
     }
 
     /// Android startOnlineTranslate: record the original input as history and
@@ -668,6 +732,7 @@ impl AppSink {
         self.online_text = None;
         self.online_engine = None;
         self.online_phase = OnlinePhase::Translating;
+        self.result_released = false;
         self.native_scroll = 0;
         self.native_link_rect = None;
         self.native_scissors_rect = None;
@@ -703,13 +768,16 @@ impl AppSink {
         while let Ok(result) = self.suggest_rx.try_recv() {
             if result.id != self.latest_suggest_id { continue; }
             let t = win_shell::strings();
-            let mut items: Vec<String> = Vec::new();
+            let mut items: Vec<win_shell::SuggestItem> = Vec::new();
             let mut actions: Vec<(String, SyntheticAction)> = Vec::new();
             if result.items.is_empty() {
                 if !self.has_enabled_dicts() {
                     let import_row = format!("{} · {}", t.no_dict, t.import_dict_entry);
                     actions.push((import_row.clone(), SyntheticAction::ImportDict));
-                    items.push(import_row);
+                    items.push(win_shell::SuggestItem {
+                        text: import_row,
+                        kind: win_shell::SuggestKind::Import,
+                    });
                 }
                 // Android shows only the clickable "在线翻译 xxx" entry when
                 // there is no prefix/lemma match; there is no "未找到相关建议"
@@ -717,12 +785,18 @@ impl AppSink {
                 // alone (plus import when no dictionary is enabled).
                 let online = fill(t.online_translate_link, &result.text);
                 actions.push((online.clone(), SyntheticAction::Online(result.text.clone())));
-                items.push(online);
+                items.push(win_shell::SuggestItem {
+                    text: online,
+                    kind: win_shell::SuggestKind::Online,
+                });
             } else {
-                items = result.items;
+                items = result.items.into_iter().map(|text| win_shell::SuggestItem {
+                    text,
+                    kind: win_shell::SuggestKind::Word,
+                }).collect();
             }
             self.synthetic_suggest = actions;
-            set_suggestions(&items);
+            win_shell::set_suggestions_ex(&items);
         }
     }
 
@@ -782,8 +856,10 @@ impl AppSink {
 
     fn needs_web_view(&self) -> bool {
         // Dictionary entries, online translation results and the word picker
-        // need HTML/CSS/JS (inlined dictionary stylesheets/scripts), so they
-        // render through Ultralight. Empty/not-found/link states stay native.
+        // need HTML/CSS/JS (inlined dictionary stylesheets/scripts, Markdown
+        // to HTML matching Android EntryActivity, collapsible sections and
+        // result selection), so they render through Ultralight. Empty,
+        // not-found and loading states stay native.
         if self.picker.is_some() { return true; }
         !self.current_sections.is_empty() || self.online_text.is_some()
     }
@@ -836,12 +912,13 @@ impl AppSink {
         let hwnd = popup_hwnd();
         if hwnd.is_null() { return; }
         let (w, h) = popup_client_size();
-        let top = topbar_height(self.dpi);
-        let left = if self.main_mode {
-            win_shell::sidebar_width_px(self.config.main_sidebar_width, self.dpi)
-                + win_shell::splitter_width_px(self.dpi)
-        } else { 0 };
-        let rect = RECT { left, top, right: w as i32, bottom: h as i32 };
+        let (vw, vh, _scale, top, left) = view_metrics(&self.config, self.dpi, (w, h), self.main_mode);
+        let rect = RECT {
+            left,
+            top,
+            right: left + vw as i32,
+            bottom: top + vh as i32,
+        };
         if rect.right > rect.left && rect.bottom > rect.top {
             unsafe { InvalidateRect(hwnd, &rect, 0) };
         }
@@ -1269,15 +1346,17 @@ impl AppSink {
             return;
         }
         if !self.needs_web_view() {
-            // Native GDI path: sidebar, empty state, not-found link and online
-            // Markdown all render without WebCore. Hide and purge the view.
+            // Native GDI path: sidebar, empty state and not-found link render
+            // without WebCore. Hide and purge the view.
             self.ensure_inline_tokens();
             self.set_web_visible(false);
             self.invalidate_all();
             return;
         }
-        // Dictionary entries, online translation results and the word picker
-        // need Ultralight to inline dictionary CSS/JS and run entry scripts.
+        // Dictionary entries, online translation results (Markdown converted
+        // to HTML exactly like Android's EntryActivity) and the word picker
+        // need Ultralight to inline CSS/JS, run entry scripts and support
+        // collapsible sections and text selection.
         self.discard_inline_edit();
         self.ensure_host();
         let set = self.dicts.read().ok().map(|g| Arc::clone(&g));
@@ -1506,6 +1585,10 @@ impl AppSink {
     fn poll_results(&mut self) {
         while let Ok(result) = self.result_rx.try_recv() {
             if result.id != self.latest_id { continue; }
+            // The window was hidden while the lookup was in flight: drop the
+            // result instead of keeping dictionary HTML in background memory.
+            if !self.popup_visible { continue; }
+            self.result_released = false;
             self.current_sections = result.sections;
             self.current_word = result.word.clone();
             self.online_text = None;
@@ -1539,6 +1622,8 @@ impl AppSink {
     fn poll_translation(&mut self) {
         while let Ok(result) = self.translate_rx.try_recv() {
             if result.id != self.latest_id { continue; }
+            if !self.popup_visible { continue; }
+            self.result_released = false;
             self.native_scroll = 0;
             match (result.text, result.error) {
                 (Some(text), _) => {
@@ -2764,7 +2849,7 @@ impl AppSink {
                 self.popup_visible = true;
                 self.force_full_paint = true;
                 set_search_text(&self.current_word);
-                self.render_current();
+                self.restore_released_result();
             }
             ShellEvent::MainShown => {
                 // Tray click / main hotkey: persistent main lookup page with
@@ -2778,7 +2863,7 @@ impl AppSink {
                 self.force_full_paint = true;
                 self.sidebar_scroll = 0;
                 set_search_text_force(&self.current_word);
-                self.render_current();
+                self.restore_released_result();
             }
             ShellEvent::Hidden => {
                 // Only a main-window close/hide to tray starts the countdown.
@@ -2792,11 +2877,13 @@ impl AppSink {
                 self.main_mode = false;
                 self.cancel_suggestions();
                 set_suggestions(&[]);
+                self.release_last_result();
                 self.set_web_visible(false);
-                // Do not invalidate latest_id here: a translation started by
-                // a click can finish after the popup auto-hides, and the next
-                // lookup must still show that result. set_web_visible(false)
-                // already unfocuses and releases renderer idle memory.
+                // Keep latest_id unchanged: results that arrive while hidden
+                // are dropped by poll_results/poll_translation instead of being
+                // retained in background memory; the next show replays
+                // current_word. set_web_visible(false) already unfocuses and
+                // releases renderer idle memory.
                 self.pronouncer.stop();
                 if was_main {
                     self.closed_to_tray = true;
@@ -3265,6 +3352,28 @@ fn load_sudachi_tokenizer() -> Option<jp_tokenizer::JpTokenizer> {
     let prefs = storage::load_sudachi_prefs();
     jp_tokenizer::active(&storage::sudachi_dir(), &prefs.active_type)
         .and_then(|p| jp_tokenizer::JpTokenizer::open(&p).ok())
+}
+
+/// Load Sudachi on first actual need (Japanese lemma/tokenization), matching
+/// Android's lazy `SudachiTokenizer.tokenize` initialization instead of
+/// keeping the dictionary resident from application startup. A failed attempt
+/// is cached until the settings/download path sends ReloadTokenizer.
+fn ensure_tokenizer(
+    slot: &mut Option<Arc<jp_tokenizer::JpTokenizer>>,
+    attempted: &mut bool,
+) -> bool {
+    if slot.is_some() { return true; }
+    if *attempted { return false; }
+    *attempted = true;
+    let started = Instant::now();
+    *slot = load_sudachi_tokenizer().map(Arc::new);
+    let elapsed_ms = started.elapsed().as_millis();
+    if slot.is_some() {
+        tracing::info!(elapsed_ms, "Sudachi tokenizer loaded lazily");
+    } else {
+        tracing::info!(elapsed_ms, "Sudachi tokenizer unavailable");
+    }
+    slot.is_some()
 }
 
 /// Must match entry_render::html::render's empty-state markup.
@@ -3800,7 +3909,6 @@ fn query_thread(
     tx: Sender<QueryResult>,
     suggest_tx: Sender<SuggestResult>,
     pick_tx: Sender<PickResult>,
-    self_tx: Sender<QueryRequest>,
 ) {
     let mut set: Option<Arc<dict_core::DictionarySet>> = None;
     let mut titles: Vec<(u32, String)> = Vec::new();
@@ -3808,9 +3916,10 @@ fn query_thread(
     // result cache): drop the least-recently-used entry instead of clearing
     // the whole cache when full.
     let mut suggest_cache: std::collections::VecDeque<(String, Vec<String>)> = std::collections::VecDeque::new();
-    let mut tokenizer: Option<Arc<jp_tokenizer::JpTokenizer>> = load_sudachi_tokenizer().map(Arc::new);
-    let mut reload_seq: u64 = 0;
-    if tokenizer.is_some() { tracing::info!("Sudachi tokenizer ready"); }
+    // Sudachi is deliberately not loaded at startup: it is opened on the first
+    // Japanese lookup/lemma/sentence-pick request that actually needs it.
+    let mut tokenizer: Option<Arc<jp_tokenizer::JpTokenizer>> = None;
+    let mut tokenizer_load_attempted = false;
     let mut pending_queries: std::collections::VecDeque<QueryRequest> = std::collections::VecDeque::new();
     loop {
         let req = match pending_queries.pop_front() {
@@ -3841,22 +3950,12 @@ fn query_thread(
                 suggest_cache.clear();
             }
             QueryRequest::ReloadTokenizer => {
-                // Load off the query worker so lookups/suggestions keep using
-                // the previous tokenizer snapshot instead of blocking.
-                reload_seq += 1;
-                let seq = reload_seq;
-                let qtx = self_tx.clone();
-                std::thread::spawn(move || {
-                    let tokenizer = load_sudachi_tokenizer().map(Arc::new);
-                    let _ = qtx.send(QueryRequest::TokenizerReady { seq, tokenizer });
-                });
-            }
-            QueryRequest::TokenizerReady { seq, tokenizer: loaded } => {
-                if seq == reload_seq {
-                    tokenizer = loaded;
-                    suggest_cache.clear();
-                    tracing::info!(ready = tokenizer.is_some(), "Sudachi tokenizer reloaded");
-                }
+                // Do not read the dictionary here: invalidate the cached
+                // tokenizer and let the next kana operation load it on demand.
+                tokenizer = None;
+                tokenizer_load_attempted = false;
+                suggest_cache.clear();
+                tracing::info!("Sudachi tokenizer invalidated; reloading lazily on demand");
             }
             QueryRequest::Suggest { id, text } => {
                 let trimmed = text.trim().to_string();
@@ -3869,6 +3968,14 @@ fn query_thread(
                 } else {
                     let items = match &set {
                         Some(s) => {
+                            // Android suggestWithLemmas: lemmatize only when the
+                            // exact input is not itself a dictionary headword
+                            // (prefix suggestions existing does not skip it).
+                            let needs_jp = trimmed.chars().any(|c| ('\u{3040}'..='\u{30ff}').contains(&c))
+                                && !s.contains_word(&trimmed);
+                            if needs_jp {
+                                ensure_tokenizer(&mut tokenizer, &mut tokenizer_load_attempted);
+                            }
                             let jp = |w: &str| tokenizer.as_ref().map(|t| t.lemmas(w)).unwrap_or_default();
                             s.suggest_with_lemmas(&trimmed, 30, jp)
                         }
@@ -3929,49 +4036,51 @@ fn query_thread(
                             }
                         }
                     }
-                } else if tokenizer.is_none() {
-                    // Android EntryActivity.showWordPicker: a Japanese sentence
-                    // requires Sudachi; surface the download prompt.
-                    need_sudachi = true;
-                } else if let (Some(tok), Some(s)) = (tokenizer.as_ref(), set_ref) {
-                    // analyze.py uses SplitMode.C (longest units) and shows
-                    // reading_form + part_of_speech for each token.
-                    if let Ok(tokens) = tok.tokenize_c(&sentence) {
-                        for m in tokens {
-                            let surface = m.surface.trim().to_string();
-                            if surface.is_empty() { continue; }
-                            if m.pos.first().map(|p| p == "補助記号").unwrap_or(false) { continue; }
-                            let base = if m.dictionary_form.trim().is_empty() { surface.clone() } else { m.dictionary_form.trim().to_string() };
-                            let normalized = m.normalized_form.trim().to_string();
-                            let mut word = base.clone();
-                            let mut found = s.contains_word(&base);
-                            if !found && surface != base && s.contains_word(&surface) {
-                                word = surface.clone();
-                                found = true;
-                            }
-                            if !found && !normalized.is_empty() && normalized != base && s.contains_word(&normalized) {
-                                word = normalized;
-                                found = true;
-                            }
-                            let reading = m.reading_form.trim().to_string();
-                            let pos = m.pos.iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join(" ");
-                            picks.push(PickItem { word, surface, found, reading, pos });
-                        }
-                    }
                 } else {
-                    // Tokenizer exists but no enabled dictionary set: still
-                    // tokenize so the picker can show tokens; lookups will be
-                    // empty and show the not-found placeholder.
-                    if let Some(tok) = tokenizer.as_ref() {
+                    // A Japanese sentence picker needs Sudachi: load it lazily
+                    // now; if it is not installed surface the download prompt.
+                    if !ensure_tokenizer(&mut tokenizer, &mut tokenizer_load_attempted) {
+                        need_sudachi = true;
+                    } else if let (Some(tok), Some(s)) = (tokenizer.as_ref(), set_ref) {
+                        // analyze.py uses SplitMode.C (longest units) and shows
+                        // reading_form + part_of_speech for each token.
                         if let Ok(tokens) = tok.tokenize_c(&sentence) {
                             for m in tokens {
                                 let surface = m.surface.trim().to_string();
                                 if surface.is_empty() { continue; }
                                 if m.pos.first().map(|p| p == "補助記号").unwrap_or(false) { continue; }
-                                let word = if m.dictionary_form.trim().is_empty() { surface.clone() } else { m.dictionary_form.trim().to_string() };
+                                let base = if m.dictionary_form.trim().is_empty() { surface.clone() } else { m.dictionary_form.trim().to_string() };
+                                let normalized = m.normalized_form.trim().to_string();
+                                let mut word = base.clone();
+                                let mut found = s.contains_word(&base);
+                                if !found && surface != base && s.contains_word(&surface) {
+                                    word = surface.clone();
+                                    found = true;
+                                }
+                                if !found && !normalized.is_empty() && normalized != base && s.contains_word(&normalized) {
+                                    word = normalized;
+                                    found = true;
+                                }
                                 let reading = m.reading_form.trim().to_string();
                                 let pos = m.pos.iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join(" ");
-                                picks.push(PickItem { word, surface, found: false, reading, pos });
+                                picks.push(PickItem { word, surface, found, reading, pos });
+                            }
+                        }
+                    } else {
+                        // Tokenizer exists but no enabled dictionary set: still
+                        // tokenize so the picker can show tokens; lookups will be
+                        // empty and show the not-found placeholder.
+                        if let Some(tok) = tokenizer.as_ref() {
+                            if let Ok(tokens) = tok.tokenize_c(&sentence) {
+                                for m in tokens {
+                                    let surface = m.surface.trim().to_string();
+                                    if surface.is_empty() { continue; }
+                                    if m.pos.first().map(|p| p == "補助記号").unwrap_or(false) { continue; }
+                                    let word = if m.dictionary_form.trim().is_empty() { surface.clone() } else { m.dictionary_form.trim().to_string() };
+                                    let reading = m.reading_form.trim().to_string();
+                                    let pos = m.pos.iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join(" ");
+                                    picks.push(PickItem { word, surface, found: false, reading, pos });
+                                }
                             }
                         }
                     }
@@ -3998,7 +4107,7 @@ fn query_thread(
                 // There is deliberately no sentence/headword truncation: a
                 // full sentence that has no entry must fall through to the
                 // "在线翻译" state instead of matching an unrelated prefix.
-                let resolve = |word: &str| -> (String, Vec<dict_core::EntryHit>) {
+                let mut resolve = |word: &str| -> (String, Vec<dict_core::EntryHit>) {
                     let hits = direct(word);
                     if !hits.is_empty() {
                         return (word.to_string(), hits);
@@ -4011,9 +4120,11 @@ fn query_thread(
                         }
                     };
                     if word.chars().any(|c| ('\u{3040}'..='\u{30ff}').contains(&c)) {
-                        if let Some(tok) = &tokenizer {
-                            for lemma in tok.lemmas(word) {
-                                push(lemma, &mut candidates, &mut seen);
+                        if ensure_tokenizer(&mut tokenizer, &mut tokenizer_load_attempted) {
+                            if let Some(tok) = tokenizer.as_ref() {
+                                for lemma in tok.lemmas(word) {
+                                    push(lemma, &mut candidates, &mut seen);
+                                }
                             }
                         }
                     } else {
@@ -4171,8 +4282,7 @@ fn main() -> anyhow::Result<()> {
     let dicts = Arc::new(RwLock::new(Arc::clone(&set)));
 
     let query_sender = query_tx.clone();
-    let reload_tx = query_tx.clone();
-    std::thread::spawn(move || query_thread(query_rx, result_tx, suggest_tx, pick_tx, reload_tx));
+    std::thread::spawn(move || query_thread(query_rx, result_tx, suggest_tx, pick_tx));
     std::thread::spawn(move || ocr_thread(ocr_req_rx, ocr_res_tx));
     let locale = match win_shell::system_lang() {
         win_shell::Lang::ZhCn => "zh".to_string(),
@@ -4218,7 +4328,7 @@ fn main() -> anyhow::Result<()> {
         anki_client: extras::anki::Client::new(&config.anki.endpoint, None),
         config, db, dicts, titles,
         host: None, in_event: false, pending_events: std::collections::VecDeque::new(), dpi: 96,
-        current_word: String::new(), current_sections: Vec::new(), online_text: None,
+        current_word: String::new(), current_sections: Vec::new(), result_released: false, online_text: None,
         online_engine: None,
         online_phase: OnlinePhase::Idle, has_online_engine, online_engines,
         local_voices, closed_to_tray: false, tray_view_destroy_deadline: None,
@@ -4300,25 +4410,28 @@ mod tests {
     #[test]
     fn view_metrics_keep_surface_in_physical_pixels() {
         let config = storage::Config::default();
+        // Every viewport is inset from the outer 1 px frame (left/right/bottom)
+        // so WS_CLIPCHILDREN cannot hide the parent-painted window border.
         let (w, h, scale, top, left) = view_metrics(&config, 96, (920, 600), false);
-        assert_eq!((w, h, top, left), (920, 554, 46, 0));
+        assert_eq!((w, h, top, left), (918, 555, 44, 1));
         assert_eq!(scale, 1.0);
-        assert_eq!((w as f64 * scale, h as f64 * scale), (920.0, 554.0));
+        assert_eq!((w as f64 * scale, h as f64 * scale), (918.0, 555.0));
 
         let (w, h, scale, top, left) = view_metrics(&config, 120, (1150, 750), false);
-        assert_eq!((w, h, scale, top, left), (1150, 692, 1.25, 58, 0));
+        assert_eq!((w, h, scale, top, left), (1148, 694, 1.25, 55, 1));
 
         let (w, h, scale, top, left) = view_metrics(&config, 192, (1840, 1200), false);
-        assert_eq!((w, h, scale, top, left), (1840, 1108, 2.0, 92, 0));
+        assert_eq!((w, h, scale, top, left), (1838, 1111, 2.0, 88, 1));
 
         // 150% scaling as observed on the test machine: the surface must
         // match the physical client area, not be divided by device_scale.
         let (w, h, scale, top, left) = view_metrics(&config, 144, (1096, 936), false);
-        assert_eq!((w, h, scale, top, left), (1096, 867, 1.5, 69, 0));
+        assert_eq!((w, h, scale, top, left), (1094, 869, 1.5, 66, 1));
 
-        // Main mode reserves the self-drawn sidebar and splitter on the left.
+        // Main mode reserves the self-drawn sidebar and splitter on the left,
+        // and the same outer border on the right/bottom.
         let (w, h, scale, top, left) = view_metrics(&config, 96, (1200, 600), true);
-        assert_eq!((w, h, scale, top, left), (894, 554, 1.0, 46, 306));
+        assert_eq!((w, h, scale, top, left), (871, 555, 1.0, 44, 328));
     }
 
     #[test]
@@ -4326,7 +4439,7 @@ mod tests {
         let mut config = storage::Config::default();
         config.zoom_percent = 125;
         let (w, h, scale, _, _) = view_metrics(&config, 96, (920, 600), false);
-        assert_eq!((w, h, scale), (920, 554, 1.25));
+        assert_eq!((w, h, scale), (918, 555, 1.25));
     }
 
     #[test]

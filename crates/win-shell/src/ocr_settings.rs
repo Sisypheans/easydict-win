@@ -5,14 +5,16 @@
 //! main settings window.
 
 use std::ptr;
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Sender};
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::i18n::strings;
@@ -21,6 +23,7 @@ use crate::window::wide;
 use crate::Result;
 
 const CLASS: &str = "EasyDictWinOcrSettings";
+const WM_APP_OCR_EVENT: u32 = 0x8000 + 20;
 
 #[derive(Debug, Clone)]
 pub struct OcrSnapshot {
@@ -52,7 +55,7 @@ struct OcrState {
     installed: bool,
     runner: Arc<OcrRunner>,
     tx: Sender<OcrEvent>,
-    rx: Receiver<OcrEvent>,
+    events: Arc<Mutex<Vec<OcrEvent>>>,
     busy: bool,
     downloaded: u64,
     total: Option<u64>,
@@ -254,9 +257,8 @@ fn dispatch_job(hwnd: HWND, job: OcrJob) {
 
 fn poll_events(hwnd: HWND) {
     let events: Vec<OcrEvent> = with_state(hwnd, |st| {
-        let mut out = Vec::new();
-        while let Ok(ev) = st.rx.try_recv() { out.push(ev); }
-        out
+        let mut q = st.events.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *q)
     }).unwrap_or_default();
     if events.is_empty() { return; }
     with_state(hwnd, |st| {
@@ -331,9 +333,20 @@ pub fn show_ocr_settings(parent: HWND, snapshot: OcrSnapshot, runner: Arc<OcrRun
     let title_font = ui::create_font(sc(20, dpi), FW_SEMIBOLD as i32);
     let small_font = ui::create_font(sc(12, dpi), FW_NORMAL as i32);
     let (tx, rx) = mpsc::channel();
+    let events: Arc<Mutex<Vec<OcrEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let queue = Arc::clone(&events);
+    let hwnd_usize = hwnd as usize;
+    std::thread::spawn(move || {
+        while let Ok(ev) = rx.recv() {
+            let hwnd = hwnd_usize as HWND;
+            if unsafe { IsWindow(hwnd) } == 0 { break; }
+            if let Ok(mut q) = queue.lock() { q.push(ev); }
+            if unsafe { PostMessageW(hwnd, WM_APP_OCR_EVENT, 0, 0) } == 0 { break; }
+        }
+    });
     let state = Box::new(OcrState {
         installed: snapshot.installed,
-        runner, tx, rx,
+        runner, tx, events,
         busy: false, downloaded: 0, total: None,
         done: false, dark, dpi, hover: None, pressed: None,
         result: String::new(), result_ok: true,
@@ -342,7 +355,6 @@ pub fn show_ocr_settings(parent: HWND, snapshot: OcrSnapshot, runner: Arc<OcrRun
     let raw = Box::into_raw(state);
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
-        SetTimer(hwnd, 1, 100, None);
         ui::show_modal_window(parent, hwnd, hwnd);
     }
     let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -356,7 +368,6 @@ pub fn show_ocr_settings(parent: HWND, snapshot: OcrSnapshot, runner: Arc<OcrRun
         if with_state(hwnd, |st| st.done).unwrap_or(true) { break; }
     }
     unsafe {
-        KillTimer(hwnd, 1);
         ui::close_modal_window(parent, hwnd);
         drop(Box::from_raw(raw));
     }
@@ -375,7 +386,42 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRES
         match msg {
             WM_ERASEBKGND => 1,
             WM_PAINT => { paint(hwnd); 0 }
-            WM_TIMER if wparam == 1 => { poll_events(hwnd); 0 }
+            WM_APP_OCR_EVENT => { poll_events(hwnd); 0 }
+            WM_KEYDOWN => {
+                match wparam as u16 {
+                    VK_ESCAPE => {
+                        with_state(hwnd, |st| st.done = true);
+                        PostMessageW(hwnd, WM_NULL, 0, 0);
+                        0
+                    }
+                    VK_RETURN => {
+                        let target = with_state(hwnd, |st| st.hover).flatten().unwrap_or(Hot::Close);
+                        activate_hot(hwnd, target);
+                        0
+                    }
+                    VK_TAB => {
+                        let shift = (GetKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0;
+                        let changed = with_state(hwnd, |st| {
+                            let mut list = Vec::new();
+                            if !st.busy {
+                                list.push(if st.installed { Hot::Delete } else { Hot::Download });
+                            }
+                            list.push(Hot::Close);
+                            let next = match (st.hover.and_then(|h| list.iter().position(|&x| x == h)), shift) {
+                                (None, false) => 0,
+                                (None, true) => list.len() - 1,
+                                (Some(i), false) => (i + 1) % list.len(),
+                                (Some(i), true) => (i + list.len() - 1) % list.len(),
+                            };
+                            let target = Some(list[next]);
+                            if st.hover != target { st.hover = target; true } else { false }
+                        }).unwrap_or(false);
+                        if changed { InvalidateRect(hwnd, ptr::null(), 0); }
+                        0
+                    }
+                    _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+                }
+            }
             WM_MOUSEMOVE => {
                 let x = crate::loword_lparam(lparam) as i16 as i32;
                 let y = crate::hiword_lparam(lparam) as i16 as i32;

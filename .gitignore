@@ -2,6 +2,7 @@
 /target/
 **/*.rs.bk
 *.pdb
+/icon_preview/
 
 # Downloaded SDK archives (unpacked into /sdk/, which is ignored too)
 /.downloads/

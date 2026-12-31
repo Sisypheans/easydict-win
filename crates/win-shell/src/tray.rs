@@ -123,7 +123,7 @@ impl TrayIcon {
         // The shell's anchor is undefined for some v4 notification events;
         // always fall back to the live cursor for placeholders.
         let at = if anchor.x <= 0 || anchor.y <= 0 {
-            crate::window::cursor_point()
+            crate::screen::cursor_point()
         } else {
             anchor
         };

@@ -5,6 +5,7 @@
 //! `EventSink` implemented by the `app` crate, on the UI thread only.
 
 mod anki_preview;
+mod auto_hide;
 mod autostart;
 mod capture;
 mod clipboard;
@@ -14,6 +15,7 @@ mod hotkey;
 mod icon;
 mod i18n;
 mod japanese;
+mod screen;
 mod search_box;
 mod settings;
 mod settings_ui;
@@ -24,6 +26,8 @@ mod topbar;
 mod tray;
 mod ui_font;
 mod window;
+mod window_role;
+mod window_state;
 
 use std::ffi::c_void;
 use std::ptr;
@@ -64,11 +68,11 @@ pub use settings::{
     DictRow, DictionaryOp, LocalVoiceOption, OnlineEngineValue, PreviewRequest, SettingsResult,
     SettingsValues, show_settings,
 };
-pub use suggest::set_suggestions;
+pub use suggest::{set_suggestions, set_suggestions_ex, SuggestItem, SuggestKind};
 pub use theme::{ColorTokens, Theme, system_uses_dark};
 pub use window::{
     main_search_rect, post_favorite_indicator, post_theme, scale_dip, sidebar_width_px,
-    splitter_width_px, topbar_height_px,
+    splitter_width_px, topbar_height_px, window_border_px,
 };
 
 use window::Windows;
@@ -174,6 +178,13 @@ pub trait EventSink: 'static {
 }
 
 pub(crate) const WM_APP_DOUBLE_COPY: u32 = 0x8000 + 1;
+/// GoldenDict-ng scanpopup polls the cursor at 30 ms while the transient
+/// popup is visible (`mouseGrabPoll`). The embedded renderer runs in a
+/// WS_CHILD window, so when the pointer leaves over that child or the search
+/// box the parent popup never receives WM_MOUSELEAVE; polling is the only
+/// child-window-agnostic trigger and matches upstream. It is armed only while
+/// the quick popup is visible, never when hidden or in main-window mode.
+const AUTO_HIDE_POLL_MS: u64 = 30;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 
 static FRAME_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -244,14 +255,17 @@ fn take_expired_wake(now_ms: u64) {
     }
 }
 
-/// Wait timeout until the next event-driven deadline (shared worker wake or
-/// the popup's auto-hide deadline), or INFINITE when the UI is fully idle.
+/// Wait timeout until the next event-driven deadline (shared worker wake,
+/// the popup's auto-hide deadline, or the quick-popup cursor poll), or
+/// INFINITE when the UI is fully idle.
 fn next_wait_timeout_ms(windows: &Windows) -> u32 {
     let now = frame_clock_ms();
     let mut earliest = WAKE_AT_MS.load(std::sync::atomic::Ordering::Relaxed);
-    let st = windows.state();
-    if let Some(deadline) = st.hide_deadline {
+    if let Some(deadline) = windows.auto_hide_deadline() {
         earliest = earliest.min(instant_to_clock(deadline));
+    }
+    if windows.auto_hide_poll_active() {
+        earliest = earliest.min(now.saturating_add(AUTO_HIDE_POLL_MS));
     }
     if earliest == u64::MAX {
         INFINITE
@@ -302,7 +316,7 @@ impl Shell {
     }
 
     pub fn is_main_mode(&self) -> bool {
-        self.windows.state().main_mode
+        self.windows.role().is_main()
     }
 
     pub fn set_main_size(&mut self, width: i32, height: i32) {
@@ -317,6 +331,7 @@ impl Shell {
     /// Apply the resolved theme to the shell chrome and repaint the top bar.
     pub fn set_theme(&mut self, theme: Theme) {
         self.windows.state().theme = theme;
+        crate::suggest::set_dark(theme.is_dark());
         self.invalidate_topbar();
     }
 
@@ -347,7 +362,7 @@ impl Shell {
     }
 
     pub fn popup_size(&self) -> (i32, i32) {
-        self.windows.state().popup_size
+        self.windows.client_size()
     }
 
     pub fn hide_popup(&mut self) {
@@ -355,54 +370,13 @@ impl Shell {
     }
 
     /// GoldenDict-ng's `mouseGrabPoll` / `reactOnMouseMove` (scanpopup.cc),
-    /// driven by the existing 30 ms WM_TIMER: the cursor coordinates are
-    /// authoritative, never a leave event alone. Inside the popup cancels
-    /// the countdown and marks `mouseEnteredOnce`; outside, a held mouse
-    /// button cancels it too. Before the first entry, leaving the 60 px
-    /// proximity band hides immediately; after that, the 400 ms one-shot
-    /// timer decides. Pinned popups and the dictionary-source list are
-    /// excluded, as in `pinButtonClicked` / `uninterceptMouse`.
+    /// driven by the shell's 30 ms quick-popup poll: the decision itself lives
+    /// in `auto_hide::AutoHideState`; the shell only hides on a Hide decision.
     fn check_auto_hide(&mut self) {
-        let popup = self.windows.popup;
-        let st = self.windows.state();
-        if !st.popup_visible || st.pinned || st.main_mode || st.in_size_move { return; }
-        let Some(rect) = window::client_rect_on_screen(popup) else { return; };
-        let frame = window::frame_rect_on_screen(popup).unwrap_or(rect);
-        let cursor = cursor_position();
-        if window::cursor_in_rect(cursor, &rect) {
-            st.hide_deadline = None;
-            st.pointer_entered = true;
-            return;
+        if self.windows.poll_auto_hide() {
+            self.hide_popup();
         }
-        if window::mouse_button_down() { st.hide_deadline = None; return; }
-        // The WS_THICKFRAME resize border is still part of the visible popup;
-        // resting on it must neither hide the popup nor start the countdown.
-        if window::cursor_in_rect(cursor, &frame) {
-            st.hide_deadline = None;
-            return;
-        }
-        if !st.pointer_entered {
-            let near = RECT {
-                left: frame.left - window::HIDE_PROXIMITY,
-                top: frame.top - window::HIDE_PROXIMITY,
-                right: frame.right + window::HIDE_PROXIMITY,
-                bottom: frame.bottom + window::HIDE_PROXIMITY,
-            };
-            if !window::cursor_in_rect(cursor, &near) {
-                self.hide_popup();
-                return;
-            }
-            // Within the proximity band the popup stays until the pointer
-            // has entered once (upstream starts no countdown in this case).
-            return;
-        }
-        // Upstream's reactOnMouseMove starts hideTimer whenever an entered
-        // pointer is outside the frame; leaveEvent is not the only trigger.
-        if st.hide_deadline.is_none() {
-            st.hide_deadline = Some(std::time::Instant::now() + window::HIDE_GRACE);
-        }
-        let expired = matches!(st.hide_deadline, Some(deadline) if std::time::Instant::now() >= deadline);
-        if expired { self.hide_popup(); }
+        self.windows.clear_expired_auto_hide();
     }
 
     /// Runs the Win32 message loop until `TrayExit` or `WM_QUIT`.
@@ -427,9 +401,18 @@ impl Shell {
             if wait == WAIT_FAILED {
                 return Err(Error::Win32("MsgWaitForMultipleObjects failed"));
             }
-            let mut tick_pending = wait == WAIT_TIMEOUT;
-            if wait == WAIT_TIMEOUT {
-                take_expired_wake(frame_clock_ms());
+            let timeout_fired = wait == WAIT_TIMEOUT;
+            // A timeout can be the shared app wake deadline or only the
+            // auto-hide cursor poll. Do not emit ShellEvent::Tick for the
+            // latter: polling must stay a cheap shell-level check.
+            let mut tick_pending = false;
+            if timeout_fired {
+                let now = frame_clock_ms();
+                let wake_at = WAKE_AT_MS.load(std::sync::atomic::Ordering::Relaxed);
+                if wake_at != u64::MAX && wake_at <= now {
+                    take_expired_wake(now);
+                    tick_pending = true;
+                }
             }
             // Drain every queued message. Non-queued SendMessage callbacks
             // (tray) are re-posted by the host wndproc as WM_APP_TRAY_DISPATCH.
@@ -450,7 +433,7 @@ impl Shell {
                         continue;
                     }
                     let text = clipboard::read_unicode_text();
-                    let cursor = cursor_position();
+                    let cursor = screen::cursor_point();
                     if let Some(text) = text {
                         self.windows.show_popup(cursor);
                         self.windows.state().emit(ShellEvent::DoubleCopy { text, cursor });
@@ -489,12 +472,12 @@ impl Shell {
                         window::ACTION_HIDE => self.hide_popup(),
                         window::ACTION_CLICK => {
                             self.windows.enter_interactive();
-                            let (width, _) = self.windows.state().popup_size;
+                            let (width, _) = self.windows.client_size();
                             let x = loword_lparam(msg.lParam);
                             let y = hiword_lparam(msg.lParam);
                             let dpi = self.windows.state().dpi;
-                            let main_mode = self.windows.state().main_mode;
-                            if let Some(action) = window::action_from_point(x, y, width, dpi, main_mode) {
+                            let role = self.windows.role();
+                            if let Some(action) = window::action_from_point(x, y, width, dpi, role) {
                                 // Main-window minimize behaves like a normal app
                                 // (taskbar). Quick-popup minimize and Close hide
                                 // to the tray. Exit is via the tray menu.
@@ -503,7 +486,7 @@ impl Shell {
                                     continue;
                                 }
                                 if action == TopbarAction::MinimizeToTray {
-                                    if main_mode {
+                                    if role.is_main() {
                                         unsafe {
                                             ShowWindow(self.windows.popup, SW_MINIMIZE);
                                         }
@@ -513,7 +496,7 @@ impl Shell {
                                     continue;
                                 }
                                 if action == TopbarAction::MaximizeRestore {
-                                    if main_mode {
+                                    if role.is_main() {
                                         let popup = self.windows.popup;
                                         unsafe {
                                             if IsZoomed(popup) != 0 {
@@ -583,9 +566,9 @@ impl Shell {
                     let at = if event == Some(tray::TrayEvent::ContextMenu)
                         && ((msg.lParam >> 16) & 0xFFFF) != 0
                     {
-                        cursor_position()
+                        screen::cursor_point()
                     } else {
-                        tray::anchor(msg.wParam).unwrap_or_else(cursor_position)
+                        tray::anchor(msg.wParam).unwrap_or_else(screen::cursor_point)
                     };
                     tracing::info!(event = msg.lParam, x = at.x, y = at.y, "tray callback");
                     match event {
@@ -635,23 +618,12 @@ impl Shell {
             }
             if tick_pending {
                 self.windows.state().emit(ShellEvent::Tick);
+            }
+            if tick_pending || timeout_fired {
                 self.check_auto_hide();
-                // Never leave an expired auto-hide deadline armed when
-                // check_auto_hide skipped (pinned/main/hidden): a past
-                // deadline would make the next wait timeout 0 forever.
-                let st = self.windows.state();
-                if matches!(st.hide_deadline, Some(d) if Instant::now() >= d) {
-                    st.hide_deadline = None;
-                }
             }
         }
     }
-}
-
-fn cursor_position() -> Point {
-    let mut p: POINT = unsafe { std::mem::zeroed() };
-    unsafe { GetCursorPos(&mut p) };
-    Point { x: p.x, y: p.y }
 }
 
 struct SingleInstance {

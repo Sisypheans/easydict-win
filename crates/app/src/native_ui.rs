@@ -131,12 +131,8 @@ struct Colors {
     card: u32,
     text: u32,
     secondary: u32,
-    hover: u32,
     accent: u32,
     divider: u32,
-    head_bg: u32,
-    head_text: u32,
-    head_border: u32,
     content_bg: u32,
     // Design C — mist-blue sidebar palette.
     side_top: u32,
@@ -174,8 +170,7 @@ fn colors(theme: Theme) -> Colors {
     if dark {
         Colors {
             card: rgb(0x1A202B), text: rgb(0xE7EDF6), secondary: rgb(0x8C9BB0),
-            hover: rgb(0x243045), accent: rgb(0x6E9BFF), divider: rgb(0x2A3648),
-            head_bg: rgb(0x1A2332), head_text: rgb(0xC4D0E2), head_border: rgb(0x263449),
+            accent: rgb(0x6E9BFF), divider: rgb(0x2A3648),
             content_bg: rgb(0x10151D),
             side_top: rgb(0x151B26), side_bottom: rgb(0x1B2230),
             side_card: rgb(0x1E2532), side_shadow: rgb(0x10141B), side_border: rgb(0x2B374A),
@@ -193,8 +188,7 @@ fn colors(theme: Theme) -> Colors {
     } else {
         Colors {
             card: rgb(0xFFFFFF), text: rgb(0x1D2634), secondary: rgb(0x7A8BA1),
-            hover: rgb(0xF3F8FE), accent: rgb(0x4C84F4), divider: rgb(0xDFE8F2),
-            head_bg: rgb(0xEEF4FB), head_text: rgb(0x3A4B63), head_border: rgb(0xE3ECF6),
+            accent: rgb(0x4C84F4), divider: rgb(0xDFE8F2),
             content_bg: rgb(0xFFFFFF),
             side_top: rgb(0xEAF2FA), side_bottom: rgb(0xF7FAFD),
             side_card: rgb(0xFDFEFF), side_shadow: rgb(0xDCE8F5), side_border: rgb(0xE3ECF6),
@@ -275,41 +269,6 @@ unsafe fn text(hdc: HDC, s: &str, mut rect: RECT, color: u32, flags: u32) -> i32
         rect = r;
         rect.bottom - rect.top
     }
-}
-
-fn strip_markup(s: &str) -> String {
-    // Remove lightweight inline Markdown markers for native GDI paragraphs.
-    let mut out = String::with_capacity(s.len());
-    let chars: Vec<char> = s.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '`' { i += 1; continue; }
-        if i + 1 < chars.len() && matches!((chars[i], chars[i + 1]), ('*', '*') | ('_', '_')) {
-            i += 2;
-            continue;
-        }
-        if chars[i] == '\\' && i + 1 < chars.len() { i += 1; }
-        // [label](url) -> label (url)
-        if chars[i] == '[' {
-            if let Some(close) = chars[i + 1..].iter().position(|&c| c == ']') {
-                let label_end = i + 1 + close;
-                if label_end + 1 < chars.len() && chars[label_end + 1] == '(' {
-                    if let Some(rel) = chars[label_end + 2..].iter().position(|&c| c == ')') {
-                        let url_end = label_end + 2 + rel;
-                        out.extend(&chars[i + 1..label_end]);
-                        out.push_str(" (");
-                        out.extend(&chars[label_end + 2..url_end]);
-                        out.push(')');
-                        i = url_end + 1;
-                        continue;
-                    }
-                }
-            }
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    out
 }
 
 /// Screen-space rect of one hovered tab/row, used for damage-region repaint.
@@ -967,15 +926,6 @@ pub(super) fn paint_content(st: &mut AppSink, hdc: HDC, client_w: i32, client_h:
                 );
             }
         }
-        unsafe { RestoreDC(hdc, saved_clip) };
-        return;
-    }
-
-    if let Some(markdown) = st.online_text.clone() {
-        st.native_hover = 0;
-        st.native_token_hover = None;
-        let title = st.online_engine.clone();
-        paint_markdown(st, hdc, area, &markdown, title.as_deref(), &c);
         unsafe { RestoreDC(hdc, saved_clip) };
         return;
     }
@@ -1707,157 +1657,6 @@ unsafe fn draw_scissors_icon(
         SelectObject(hdc, old_pen);
         DeleteObject(pen);
     }
-}
-
-/// Android `EntryRenderer.kt`: `.edc-head` is a full-width muted strip with
-/// 12px vertical / 16px horizontal padding, 14px text, a bottom hairline, and
-/// the engine name as section title. The first section has no top border.
-fn draw_online_header(st: &mut AppSink, hdc: HDC, area: RECT, title: &str, c: &Colors) -> i32 {
-    let head_h = scale(st.dpi, 47);
-    unsafe { fill(hdc, (area.left, area.top, area.right, area.top + head_h), c.head_bg) };
-    unsafe { fill(hdc, (area.left, area.top + head_h - 1, area.right, area.top + head_h), c.head_border) };
-    if let Some(_f) = FontGuard::new(hdc, st.dpi, 14, 400, "Segoe UI") {
-        let pad = scale(st.dpi, 16);
-        let rect = RECT {
-            left: area.left + pad,
-            top: area.top,
-            right: (area.right - pad).max(area.left + pad),
-            bottom: area.top + head_h - 1,
-        };
-        unsafe {
-            text(
-                hdc, title, rect, c.head_text,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
-        }
-    }
-    head_h
-}
-
-/// Lightweight native Markdown renderer for online translations, keeping the
-/// WebCore process unnecessary for non-dictionary content.
-fn paint_markdown(
-    st: &mut AppSink, hdc: HDC, area: RECT, markdown: &str, title: Option<&str>, c: &Colors,
-) {
-    let pad_x = scale(st.dpi, 16);
-    let pad_top = scale(st.dpi, 24);
-    let pad_bottom = scale(st.dpi, 30);
-    let head_h = title.map(|t| draw_online_header(st, hdc, area, t, c)).unwrap_or(0);
-    let body_top = area.top + head_h;
-    let saved = unsafe { SaveDC(hdc) };
-    unsafe { IntersectClipRect(hdc, area.left, body_top, area.right, area.bottom) };
-    let left = area.left + pad_x;
-    let max_w = (area.right - area.left - pad_x * 2).max(80);
-    let mut y = body_top + pad_top - st.native_scroll;
-    let mut in_code = false;
-    let mut code_buf = String::new();
-
-    let flush_code = |st: &mut AppSink, hdc: HDC, y: &mut i32, code_buf: &mut String| {
-        if code_buf.is_empty() { return; }
-        let code = std::mem::take(code_buf);
-        if let Some(_f) = FontGuard::new(hdc, st.dpi, 13, 400, "Consolas") {
-            let mut r = RECT { left: left + scale(st.dpi, 12), top: *y + scale(st.dpi, 8), right: left + max_w - scale(st.dpi, 12), bottom: 0 };
-            let w = crate::to_wide(&code);
-            unsafe {
-                DrawTextW(hdc, w.as_ptr(), w.len() as i32 - 1, &mut r, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL | DT_CALCRECT);
-            }
-            let h = (r.bottom - r.top).max(scale(st.dpi, 18));
-            unsafe { fill(hdc, (left, *y, left + max_w, *y + h + scale(st.dpi, 16)), c.hover) };
-            let mut draw = RECT { left: left + scale(st.dpi, 12), top: *y + scale(st.dpi, 8), right: left + max_w - scale(st.dpi, 12), bottom: *y + h + scale(st.dpi, 8) };
-            unsafe {
-                SetBkMode(hdc, 1);
-                SetTextColor(hdc, c.text);
-                DrawTextW(hdc, w.as_ptr(), w.len() as i32 - 1, &mut draw, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL);
-            }
-            *y += h + scale(st.dpi, 20);
-        }
-    };
-
-    for raw in markdown.lines() {
-        let line = raw.trim_end();
-        if line.trim_start().starts_with("```") {
-            if in_code {
-                flush_code(st, hdc, &mut y, &mut code_buf);
-                in_code = false;
-            } else {
-                in_code = true;
-            }
-            continue;
-        }
-        if in_code {
-            code_buf.push_str(line);
-            code_buf.push('\n');
-            continue;
-        }
-        if line.trim().is_empty() {
-            y += scale(st.dpi, 8);
-            continue;
-        }
-        if line.trim() == "---" || line.trim() == "***" {
-            unsafe { fill(hdc, (left, y, left + max_w, y + 1), c.divider) };
-            y += scale(st.dpi, 12);
-            continue;
-        }
-        let heading = line.chars().take_while(|&ch| ch == '#').count();
-        if heading > 0 && line[heading..].starts_with(' ') {
-            let px = match heading { 1 => 21, 2 => 19, 3 => 17, _ => 16 };
-            let content = line[heading..].trim();
-            if let Some(_f) = FontGuard::new(hdc, st.dpi, px, 600, "Segoe UI") {
-                let mut r = RECT { left, top: y, right: left + max_w, bottom: 0 };
-                let w = crate::to_wide(&strip_markup(content));
-                unsafe {
-                    SetBkMode(hdc, 1);
-                    SetTextColor(hdc, c.text);
-                    DrawTextW(hdc, w.as_ptr(), w.len() as i32 - 1, &mut r, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL | DT_CALCRECT);
-                    let h = r.bottom - r.top;
-                    let mut draw = RECT { left, top: y, right: left + max_w, bottom: y + h };
-                    DrawTextW(hdc, w.as_ptr(), w.len() as i32 - 1, &mut draw, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL);
-                    y += h + scale(st.dpi, 6);
-                }
-            }
-            continue;
-        }
-        // Table separator row: skip.
-        if line.contains('|') && line.chars().all(|ch| ch == '|' || ch == '-' || ch == ':' || ch == ' ') {
-            continue;
-        }
-        let (prefix, content) = if let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
-            ("• ", rest)
-        } else if let Some(rest) = line.strip_prefix("> ") {
-            ("", rest)
-        } else if line.trim_start().starts_with('|') {
-            ("", line.trim().trim_matches('|').trim())
-        } else {
-            ("", line)
-        };
-        let mut body = String::new();
-        body.push_str(prefix);
-        if line.starts_with('|') {
-            body.push_str(&strip_markup(content).replace('|', "  "));
-        } else {
-            body.push_str(&strip_markup(content));
-        }
-        if let Some(_f) = FontGuard::new(hdc, st.dpi, 15, 400, "Segoe UI") {
-            let mut r = RECT { left, top: y, right: left + max_w, bottom: 0 };
-            let w = crate::to_wide(&body);
-            unsafe {
-                DrawTextW(hdc, w.as_ptr(), w.len() as i32 - 1, &mut r, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL | DT_CALCRECT);
-            }
-            let h = r.bottom - r.top;
-            let mut draw = RECT { left, top: y, right: left + max_w, bottom: y + h };
-            unsafe {
-                SetBkMode(hdc, 1);
-                SetTextColor(hdc, if line.starts_with("> ") { c.secondary } else { c.text });
-                DrawTextW(hdc, w.as_ptr(), w.len() as i32 - 1, &mut draw, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL);
-            }
-            y += h + scale(st.dpi, 2);
-        }
-    }
-    flush_code(st, hdc, &mut y, &mut code_buf);
-    let total = (y + st.native_scroll) - (body_top + pad_top);
-    st.native_max_scroll = (total - ((area.bottom - body_top) - pad_top - pad_bottom)).max(0);
-    st.native_scroll = st.native_scroll.clamp(0, st.native_max_scroll);
-    unsafe { RestoreDC(hdc, saved) };
 }
 
 pub(super) fn screen_point_from_client(hwnd: HWND, x: i32, y: i32) -> (i32, i32) {
